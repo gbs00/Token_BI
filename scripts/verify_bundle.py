@@ -149,6 +149,7 @@ def verify(bundle: Path) -> None:
         auth_file = codex_home / "auth.json"
         auth_file.write_text(auth)
         env = {**os.environ, "TOKEN_BI_APP_DATA_DIR": directory,
+               "TOKEN_BI_AGY_ENABLED": "false",
                "TOKEN_BI_MAIN_BACKEND_BIN": str(backend), "TOKEN_BI_HOST": "127.0.0.1",
                "HOME": directory, "CODEX_HOME": str(codex_home), "NO_PROXY": "*", "no_proxy": "*",
                "TOKEN_BI_CODEX_OAUTH_USAGE_URL": usage_url,
@@ -186,9 +187,13 @@ def verify(bundle: Path) -> None:
                 main_port = status["port"]
                 assert request(main_port, "/api/v1/health")["version"] == expected
                 with opener.open(f"http://127.0.0.1:{main_port}/dashboard", timeout=5) as response:
-                    assert "20260913-fit-viewport" in response.read().decode()
+                    assert "20261213-clam-multi" in response.read().decode()
+                with opener.open(f"http://127.0.0.1:{main_port}/static/css/dashboard.css", timeout=5) as response:
+                    assert b".provider-grid" in response.read()
                 with opener.open(f"http://127.0.0.1:{main_port}/static/js/dashboard.js", timeout=5) as response:
                     assert b"visualViewport" in response.read()
+                with opener.open(f"http://127.0.0.1:{main_port}/static/img/provider-antigravity.png", timeout=5) as response:
+                    assert response.read().startswith(b"\x89PNG")
                 pairing = request(control_port, "/api/pairing?kind=fixed")
                 assert pairing["ok"] and "<svg" in pairing["svg"]
                 assert f":{main_port}/dashboard" in pairing["url"]

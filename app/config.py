@@ -29,6 +29,13 @@ class Settings:
     codex_cli_bin: str
     codex_cli_timeout_seconds: float
     local_snapshot_connector_enabled: bool
+    agy_cli_bin: str = "agy"
+    agy_cli_timeout_seconds: float = 15.0
+    agy_enabled: bool = True
+
+    @property
+    def provider_prefs_file(self) -> Path:
+        return self.config_dir / "provider_prefs.json"
 
     def ensure_directories(self) -> None:
         for directory in (
@@ -83,6 +90,9 @@ def get_settings() -> Settings:
         ),
         codex_cli_bin=os.getenv("TOKEN_BI_CODEX_CLI_BIN", "codex"),
         codex_cli_timeout_seconds=float(os.getenv("TOKEN_BI_CODEX_CLI_TIMEOUT_SECONDS", "8")),
+        agy_cli_bin=os.getenv("TOKEN_BI_AGY_BIN", "agy"),
+        agy_cli_timeout_seconds=float(os.getenv("TOKEN_BI_AGY_TIMEOUT_SECONDS", "15.0")),
+        agy_enabled=os.getenv("TOKEN_BI_AGY_ENABLED", "true").lower() in {"1", "true", "yes"},
         local_snapshot_connector_enabled=os.getenv(
             "TOKEN_BI_ENABLE_LOCAL_SNAPSHOT_CONNECTOR",
             "false",

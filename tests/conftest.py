@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+
+# app.main constructs the default container at import time.
+os.environ["TOKEN_BI_AGY_ENABLED"] = "false"
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -14,6 +19,8 @@ if str(PROJECT_ROOT) not in sys.path:
 from app.config import Settings
 from app.container import ServiceContainer
 from app.main import create_app
+from app.models.account import identity_key
+from app.services.antigravity_connector import AntigravityConnector, LoginStatus, parse_usage
 
 
 @pytest.fixture
@@ -57,6 +64,8 @@ def test_settings(tmp_path: Path) -> Settings:
         codex_cli_bin="missing-codex-for-tests",
         codex_cli_timeout_seconds=2.0,
         local_snapshot_connector_enabled=True,
+        agy_enabled=False,
+        agy_cli_bin=str(tmp_path / "missing-agy"),
     )
     settings.ensure_directories()
     settings.accounts_file.write_text(json.dumps({"accounts": []}) + "\n", encoding="utf-8")
@@ -73,3 +82,16 @@ def container(test_settings: Settings) -> ServiceContainer:
 @pytest.fixture
 def app(container: ServiceContainer, test_settings: Settings):
     return create_app(settings=test_settings, container=container)
+
+
+@pytest.fixture
+def agy_stub():
+    cli = Mock(spec=AntigravityConnector)
+    cli.check_version.return_value = "1.5.22"
+    cli.check_login_status.return_value = LoginStatus(
+        "available", "test****@example.test", identity_key("testing@example.test"),
+    )
+    cli.fetch_usage.return_value = parse_usage({"status": "SUCCESS", "command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [{"name": "Session", "remaining_fraction": 0.45}]},
+    ]}}})
+    return cli

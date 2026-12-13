@@ -104,6 +104,11 @@ class UsageSyncCoordinator:
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
 
+    @property
+    def syncing(self) -> bool:
+        with self._sync_condition:
+            return self._syncing
+
     def get_dashboard(self, account_id: Optional[str] = None) -> DashboardPayload:
         with self._state_lock:
             if not self._usage_service.access_state()[0]:

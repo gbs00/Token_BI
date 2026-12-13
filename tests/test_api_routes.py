@@ -538,3 +538,222 @@ def test_dashboard_api_maps_demo_query_to_real_visible_account(app) -> None:
     payload = response.json()
     assert payload["account"]["account_id"] == "acc_real_active"
     assert payload["metrics"][0]["remaining_pct"] == 85
+
+
+@pytest.mark.parametrize("action", ["settings", "redetect", "login"])
+def test_antigravity_management_is_local_only(app, action):
+    path = "/api/v1/providers/antigravity/" + action
+    remote = TestClient(app, client=("192.0.2.10", 54321))
+    assert remote.post(path, json={}).status_code == 403
+    assert local_client(app).post(path, json={}, headers={"Origin": "https://outside.example"}).status_code == 403
+
+
+def test_aggregate_preserves_codex_top_level_and_excludes_internal_data(app, agy_stub, monkeypatch):
+    container = app.state.container
+    account_id = _create_account_with_context(app)
+    codex = container.usage_sync_coordinator.refresh(account_id)
+    agy = container.antigravity_sync_coordinator
+    monkeypatch.setattr(agy, "_connector", agy_stub)
+    agy.update_preferences(enabled=True)
+    agy.refresh()
+    dashboard = container.get_aggregated_dashboard()
+    assert dashboard.model_dump(exclude={"providers"}) == codex.model_dump(exclude={"providers"})
+    assert not codex.providers
+    payload = TestClient(app, client=("192.0.2.10", 54321)).get("/api/v1/dashboard").json()
+    assert set(payload["providers"]) == {"codex", "antigravity"}
+    assert payload["providers"]["codex"]["summary"] == payload["summary"]
+    assert payload["providers"]["codex"]["groups"][0]["metrics"][0]["remaining_pct"] == 86
+    assert payload["providers"]["antigravity"]["groups"][0]["metrics"][0]["remaining_pct"] == 45
+    assert payload["providers"]["antigravity"]["account_label"] == "test****@example.test"
+    assert agy_stub.check_login_status.return_value.identity_key not in json.dumps(payload)
+
+
+def test_public_dashboard_whitelists_every_level_even_with_future_fields(app):
+    from pydantic import BaseModel, ConfigDict
+    from app.routes.api_routes import _public_dashboard
+
+    class ExtendedDashboard(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+    payload = app.state.container.get_aggregated_dashboard().model_dump(mode="json")
+    private = {"identity_key": "secret", "raw_cli_output": "private", "path": "/Users/private"}
+    payload.update(private)
+    payload["account"] = dict(account_id="acc_1", status="active", masked_email="person@example.org", **private)
+    payload["summary"].update(private)
+    payload["reset_credits"] = dict(available_count=1, **private)
+    metric = dict(label="Quota", remaining_pct=55, source_detail="/Users/private/file", **private)
+    payload["metrics"] = [metric]
+    payload["detail_links"] = [dict(label="Hidden", url="file:///Users/private", **private)]
+    payload["providers"]["secret"] = private
+    for provider in list(payload["providers"].values())[:2]:
+        provider.update(private)
+        provider["account_label"] = "person@example.org"
+        provider["summary"].update(private)
+        provider["reset_credits"] = payload["reset_credits"]
+        provider["message"] = "token leaked to /Users/private/secret"
+        provider["groups"] = [dict(label="Group", group_id="fixture", metrics=[metric], **private)]
+    public = _public_dashboard(ExtendedDashboard.model_validate(payload))
+    text = json.dumps(public)
+    assert "pers****@example.org" in text
+    for forbidden in ("secret", "identity_key", "person@", "/Users", "raw_cli_output", "private"):
+        assert forbidden not in text
+    assert public["providers"]["antigravity"]["groups"][0]["metrics"][0]["remaining_pct"] == 55
+
+    from app.routes.api_routes import _is_forbidden_public_text
+    assert not _is_forbidden_public_text("label", "Claude/GPT")
+    assert not _is_forbidden_public_text("label", "Claude/GPT · 5h")
+    assert _is_forbidden_public_text("label", "/Users/private")
+    assert _is_forbidden_public_text("label", "../secret")
+    assert _is_forbidden_public_text("label", "a/b/c")
+    assert _is_forbidden_public_text("message", "Claude/GPT")
+
+
+def test_runtime_status_only_records_visible_viewers_and_swr_is_opt_in(app, monkeypatch):
+    client = local_client(app)
+    sync = app.state.container.antigravity_sync_coordinator
+    calls = []
+    monkeypatch.setattr(sync, "maybe_trigger_swr", lambda: calls.append(True))
+    for url in ("/api/v1/runtime-status", "/api/v1/runtime-status?viewer=icon"):
+        payload = client.get(url).json()
+        assert payload["provider_prefs"] == {"antigravity": {"enabled": False, "refresh_mode": "10m"}}
+        assert sync.last_viewer_activity_at is None
+    assert client.get("/api/v1/dashboard").status_code == 200
+    assert sync.last_viewer_activity_at
+    sync.last_viewer_activity_at = None
+    assert client.get("/dashboard").status_code == 200
+    assert sync.last_viewer_activity_at
+    sync.last_viewer_activity_at = None
+    assert not calls
+    assert client.get("/api/v1/runtime-status?viewer=panel&swr=1").status_code == 200
+    assert sync.last_viewer_activity_at and calls == [True]
+
+
+def test_local_antigravity_settings_diagnostics_and_login(app, monkeypatch, agy_stub):
+    client = local_client(app)
+    coordinator = app.state.container.antigravity_sync_coordinator
+    monkeypatch.setattr(coordinator, "_connector", agy_stub)
+    prefix = "/api/v1/providers/antigravity"
+    for invalid in ({"refresh_mode": "2m"}, {"enabled": "false"}, {"extra": True}):
+        assert client.post(prefix + "/settings", json=invalid).status_code == 422
+    prefs = {"enabled": True, "refresh_mode": "5m"}
+    result = client.post(prefix + "/settings", json=prefs).json()
+    assert result["ok"] and result["provider_prefs"]["antigravity"] == prefs
+    coordinator.refresh()
+    assert client.get("/api/v1/runtime-status").json()["provider_prefs"]["antigravity"] == prefs
+    response = client.post(prefix + "/redetect").json()
+    assert response["ok"] and response["detected"] and response["synced"]
+    assert response["provider"]["cli_version"] == "1.5.22"
+    assert agy_stub.check_login_status.call_count == 2
+    diagnostics = client.get("/api/v1/diagnostics").json()["items"]
+    item = next(item for item in diagnostics if item["code"] == "antigravity_cli_available")
+    assert item["severity"] == "ok" and item["cli_version"] == "1.5.22"
+    agy_stub.start_login.return_value = True
+    assert client.post(prefix + "/login").json()["ok"]
+    assert not client.post(prefix + "/login").json()["ok"]
+
+
+def test_runtime_swr_immediately_returns_cached_groups_while_fetching(app, agy_stub, monkeypatch):
+    import threading
+    from datetime import timedelta
+
+    sync = app.state.container.antigravity_sync_coordinator
+    monkeypatch.setattr(sync, "_connector", agy_stub)
+    sync.update_preferences(enabled=True)
+    snapshot = sync.refresh()
+    later = snapshot.summary.last_success_at + timedelta(seconds=690)
+    monkeypatch.setattr(sync, "_now", lambda: later)
+    release = threading.Event()
+
+    def blocked():
+        assert release.wait(2)
+        return snapshot.groups
+
+    agy_stub.fetch_usage.side_effect = blocked
+    client = local_client(app)
+    try:
+        response = client.get("/api/v1/runtime-status?viewer=panel&swr=1").json()
+        pending = response["dashboard"]["providers"]["antigravity"]
+        assert pending["syncing"] and pending["state"] == "ready"
+        assert pending["groups"][0]["metrics"][0]["remaining_pct"] == 45
+        assert client.get("/api/v1/runtime-status").json()["dashboard"]["providers"]["antigravity"]["syncing"]
+    finally:
+        release.set()
+    assert sync.refresh().state.value == "ready"
+    assert agy_stub.fetch_usage.call_count == 2
+
+
+def test_refresh_both_providers_in_parallel_and_report_partial_success(app, agy_stub, monkeypatch):
+    import threading
+    from datetime import timedelta
+
+    container = app.state.container
+    sync = container.antigravity_sync_coordinator
+    monkeypatch.setattr(sync, "_connector", agy_stub)
+    sync.update_preferences(enabled=True)
+    snapshot = sync.refresh()
+    later = snapshot.summary.last_success_at + timedelta(seconds=30)
+    monkeypatch.setattr(sync, "_now", lambda: later)
+    barrier = threading.Barrier(2, timeout=2)
+
+    def codex_failed(account_id=None):
+        barrier.wait()
+        raise RuntimeError("private Codex data")
+
+    def agy_success():
+        barrier.wait()
+        return snapshot.groups
+
+    monkeypatch.setattr(container.usage_sync_coordinator, "refresh", codex_failed)
+    agy_stub.fetch_usage.side_effect = agy_success
+    result = local_client(app).post("/api/v1/dashboard/refresh").json()
+    assert result["state"] == "empty" and not result["metrics"]
+    assert result["refresh_results"]["codex"]["ok"] is False
+    assert result["refresh_results"]["antigravity"]["ok"] is True
+    assert not result["refresh_results"]["antigravity"]["cached"]
+    assert "private Codex data" not in json.dumps(result)
+
+
+def test_logout_clears_only_codex_and_does_not_disable_antigravity(app, monkeypatch, agy_stub):
+    _create_account_with_context(app)
+    container = app.state.container
+    sync = container.antigravity_sync_coordinator
+    monkeypatch.setattr(sync, "_connector", agy_stub)
+    sync.update_preferences(enabled=True)
+    sync.refresh()
+    client = local_client(app)
+    before = client.post("/api/v1/dashboard/refresh").json()
+    assert before["refresh_results"]["antigravity"]["cached"]
+    assert before["state"] == "ready"
+    assert client.post("/api/v1/account-session/logout").status_code == 200
+    after = client.get("/api/v1/dashboard").json()
+    assert after["state"] == "empty" and after["account"] is None
+    assert after["providers"]["antigravity"] == before["providers"]["antigravity"]
+    assert container.antigravity_snapshot_store.snapshot_path.exists()
+
+
+def test_dashboard_html_applies_same_public_sanitization_as_json(app, monkeypatch):
+    from app.models.usage_snapshot import DashboardSummary, PageState, ProviderSnapshot
+
+    container = app.state.container
+    raw = container.get_aggregated_dashboard()
+    dirty = raw.model_copy(update={
+        "message": "error at /Users/private/secret.json for rawperson@example.org",
+        "providers": {
+            **raw.providers,
+            "antigravity": ProviderSnapshot(
+                provider_id="antigravity",
+                label="Antigravity",
+                enabled=True,
+                availability="available",
+                state=PageState.ERROR,
+                account_label="rawperson@example.org",
+                message="failed reading /Users/private/key.pem",
+                summary=DashboardSummary(source_type="cli", source_detail="/Users/private/bin/agy"),
+            ),
+        },
+    })
+    monkeypatch.setattr(container, "get_aggregated_dashboard", lambda **_kwargs: dirty)
+    html = TestClient(app, client=("192.0.2.10", 54321)).get("/dashboard").text
+    assert "/Users/private" not in html
+    assert "rawperson@example.org" not in html
+    assert "rawp****@example.org" in html

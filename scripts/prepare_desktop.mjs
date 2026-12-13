@@ -17,7 +17,7 @@ for (const name of ['index.html', 'panel.css', 'panel.mjs', 'model.mjs', 'onboar
   await copyFile(new URL(`desktop/${name}`, root), new URL(name, output));
 }
 await mkdir(new URL('assets/', output));
-for (const name of [...icons.map(name => `${name}.svg`), 'icon.png', 'lucide-LICENSE']) {
+for (const name of [...icons.map(name => `${name}.svg`), 'icon.png', 'provider-antigravity.png', 'lucide-LICENSE']) {
   await copyFile(new URL(name, assets), new URL(`assets/${name}`, output));
 }
 console.log('Desktop production assets ready');

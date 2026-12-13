@@ -22,6 +22,8 @@ class PageState(str, Enum):
 class MetricCard(BaseModel):
     metric_type: str
     label: str
+    key: Optional[str] = None
+    group_id: Optional[str] = None
     remaining_pct: Optional[int] = None
     reset_at: Optional[datetime] = None
     window_seconds: Optional[int] = None
@@ -55,6 +57,28 @@ class DashboardSummary(BaseModel):
     is_estimated: bool = False
 
 
+class QuotaGroup(BaseModel):
+    group_id: str
+    label: str
+    metrics: list[MetricCard]
+
+
+class ProviderSnapshot(BaseModel):
+    provider_id: str
+    label: str
+    state: PageState = PageState.EMPTY
+    availability: str = "available"
+    enabled: bool = True
+    syncing: bool = False
+    message: Optional[str] = None
+    account_label: Optional[str] = None
+    cli_version: Optional[str] = None
+    refresh_mode: Optional[str] = None
+    summary: DashboardSummary = Field(default_factory=DashboardSummary)
+    groups: list[QuotaGroup] = Field(default_factory=list)
+    reset_credits: Optional[ResetCredits] = None
+
+
 class DashboardPayload(BaseModel):
     account: Optional[AccountRecord] = None
     state: PageState = PageState.EMPTY
@@ -63,3 +87,4 @@ class DashboardPayload(BaseModel):
     metrics: list[MetricCard] = Field(default_factory=list)
     reset_credits: Optional[ResetCredits] = None
     detail_links: list[DetailLink] = Field(default_factory=list)
+    providers: dict[str, ProviderSnapshot] = Field(default_factory=dict)

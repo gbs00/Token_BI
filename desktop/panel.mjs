@@ -1,4 +1,7 @@
-import { viewModel, tier, resetRemaining, lastSuccess, sources, updateModel, storedResets } from './model.mjs';
+import {
+  viewModel, tier, tone, shortCodexLabel, resetRemaining, lastSuccess,
+  sources, availabilityLabel, updateModel, storedResets,
+} from './model.mjs';
 
 const $ = id => document.getElementById(id);
 const native = Boolean(window.__TAURI__?.core?.invoke);
@@ -7,11 +10,12 @@ let preview;
 if (!native && scenario) preview = (await import('./preview.mjs')).createPreview(scenario);
 const invoke = (command, args = {}) => native ? window.__TAURI__.core.invoke(command, args) : preview
   ? preview.invoke(command, args) : Promise.reject(new Error('请从 Token BI App 打开，或使用本地预览入口。'));
-const request = action => invoke('panel_action', { action });
+const request = (action, payload) => invoke('panel_action', payload === undefined ? { action } : { action, payload });
+
 let status = null, boot = { phase: 'starting', visible: true }, view = 'home', kind = 'lan';
 let busy = false, serial = 0, qrSerial = 0, qrURL = '', qrKey = '';
 let pollRunning = false, nextRead = 0, toastTimer;
-let metricsKey, resetsKey;
+let metricsKey, agyKey, resetsKey;
 
 function feedback(message) {
   clearTimeout(toastTimer);
@@ -19,12 +23,63 @@ function feedback(message) {
   $('feedback').hidden = !message;
   toastTimer = setTimeout(() => { $('feedback').hidden = true; }, 9000);
 }
+
+function buildRow(metric, displayLabel) {
+  const pct = metric.remaining_pct;
+  const article = document.createElement('article');
+  const tierClass = pct == null ? 'tier-unknown' : `tier-${tier(pct)}`;
+  article.className = `metric ${tierClass} tone-${tone(pct)}`;
+
+  const label = document.createElement('span');
+  label.className = 'metric-label';
+  label.textContent = displayLabel;
+
+  const reset = document.createElement('span');
+  reset.className = 'metric-reset';
+  const remaining = resetRemaining(metric.reset_at);
+  if (remaining) {
+    reset.dataset.reset = metric.reset_at;
+    reset.textContent = remaining;
+  }
+
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  bar.setAttribute('aria-hidden', 'true');
+  const fill = document.createElement('div');
+  fill.className = `bar-fill${pct != null && pct > 0 && pct <= 10 ? ' is-dot' : ''}`;
+  fill.style.width = `${pct == null ? 0 : pct}%`;
+  bar.append(fill);
+
+  const value = document.createElement('span');
+  value.className = 'metric-value';
+  const number = document.createElement('span');
+  number.className = 'metric-number';
+  const unit = document.createElement('span');
+  unit.className = 'metric-unit';
+  if (pct == null) {
+    number.textContent = '—';
+    unit.textContent = '';
+  } else {
+    number.textContent = String(pct);
+    unit.textContent = '%';
+  }
+  value.append(number, unit);
+
+  article.append(label, reset, bar, value);
+  return article;
+}
+
 function render() {
-  const model = viewModel(status), hasMetrics = model.metrics.length > 0;
+  const model = viewModel(status);
+  const hasMetrics = model.metrics.length > 0;
+
   $('account').hidden = !model.account;
   $('email').textContent = model.account?.masked_email || 'Codex 账号';
   $('email').title = $('email').textContent;
-  $('source').textContent = [sources[model.summary.source_type], lastSuccess(model.summary)].filter(Boolean).join(' · ');
+  const codexFoot = [sources[model.summary.source_type], lastSuccess(model.summary)].filter(Boolean).join(' · ');
+  $('source').textContent = hasMetrics ? codexFoot : '';
+  $('source').hidden = !hasMetrics;
+
   const failing = ['stale', 'error', 'rate_limited', 'source_changed', 'reauth_required'].includes(model.state);
   const loginNeeded = ['reauth_required', 'source_changed'].includes(model.state);
   const issue = boot.phase === 'error' ? boot.message : status?.healthy === false
@@ -33,6 +88,7 @@ function render() {
   $('notice').hidden = !issue;
   $('notice').querySelector('[data-action="retry"]').textContent = boot.phase === 'ready' && status?.healthy !== false && loginNeeded ? '查看登录页' : '重试';
   $('notice-text').textContent = issue ? `${issue}${hasMetrics ? ' 当前显示上次成功数据。' : ''}` : '';
+
   $('empty').hidden = hasMetrics;
   $('metrics').hidden = !hasMetrics;
   $('login').hidden = boot.phase !== 'ready' || (model.authenticated && !loginNeeded);
@@ -40,44 +96,113 @@ function render() {
     : !model.authenticated ? '未检测到可用账号' : '等待额度数据';
   $('empty-copy').textContent = boot.phase !== 'ready' ? '' : !model.authenticated
     ? model.message || '登录后即可查看 Codex 使用额度' : '等待下一次同步';
+
   renderMetrics(model.metrics);
   renderResetCredits(model);
+  renderAntigravity(model);
+  renderSettings(model);
+
   $('diag-health').textContent = status?.healthy ? '运行中' : status?.health_error || boot.message || '等待就绪';
   $('diag-success').textContent = lastSuccess(model.summary);
-  $('diag-state').textContent = model.message || ({ready:'同步成功', empty:'等待数据', stale:'上次数据', reauth_required:'需要重新登录'}[model.state] || model.state);
+  $('diag-state').textContent = model.message || ({ ready: '同步成功', empty: '等待数据', stale: '上次数据', reauth_required: '需要重新登录' }[model.state] || model.state);
+  $('diag-agy').textContent = model.antigravity
+    ? availabilityLabel(model.antigravity.availability, model.antigravity.cli_version)
+    : '未启用';
   $('log').textContent = status?.log_tail || '暂无日志';
-  document.querySelector('[data-action="logout"]').textContent = model.authenticated ? '退出账号' : '登录账号';
+  $('codex-auth-btn').textContent = model.authenticated ? '退出账号' : '登录账号';
+
   updateButtons();
   if (view === 'qr') void updateQR();
 }
+
 function renderMetrics(metrics) {
   const key = JSON.stringify(metrics);
   if (key === metricsKey) return;
   metricsKey = key;
-  const cards = metrics.map(metric => {
-    const article = document.createElement('article');
-    article.className = `metric tier-${tier(metric.remaining_pct)}`;
-    const heading = document.createElement('div'); heading.className = 'metric-heading';
-    const label = document.createElement('h2');
-    label.textContent = metric.label || (metric.metric_type === 'weekly' ? '周额度' : '5h 额度');
-    const value = document.createElement('span'); value.className = 'metric-value';
-    const number = document.createElement('span'); number.className = 'metric-number'; number.textContent = String(metric.remaining_pct);
-    const unit = document.createElement('span'); unit.className = 'metric-unit'; unit.textContent = '%';
-    const suffix = document.createElement('small'); suffix.textContent = '剩余';
-    value.append(number, unit, suffix);
-    heading.append(label, value);
-    const bar = document.createElement('div'); bar.className = 'bar'; bar.setAttribute('aria-hidden', 'true');
-    const fill = document.createElement('div'); fill.className = 'bar-fill'; fill.style.width = `${metric.remaining_pct}%`; bar.append(fill);
-    article.append(heading, bar);
-    const remaining = resetRemaining(metric.reset_at);
-    if (remaining) {
-      const reset = document.createElement('p'); reset.className = 'reset'; reset.dataset.reset = metric.reset_at;
-      reset.textContent = `重置剩余 ${remaining}`; article.append(reset);
-    }
-    return article;
-  });
+  const cards = metrics.map(metric => buildRow(metric, shortCodexLabel(metric)));
   $('metrics').replaceChildren(...cards);
 }
+
+function renderAntigravity(model) {
+  const section = $('antigravity-section');
+  section.hidden = !model.showAntigravity;
+  if (!model.showAntigravity) return;
+
+  const agy = model.antigravity;
+  const rows = model.antigravityMetrics;
+  const hasRows = rows.length > 0;
+  $('agy-tag').textContent = agy.account_label || 'CLI';
+  $('agy-tag').title = agy.account_label || 'Antigravity CLI';
+
+  const badge = $('agy-badge');
+  if (agy.syncing) {
+    badge.textContent = '更新中…';
+    badge.className = 'status-pill syncing';
+    badge.hidden = false;
+  } else if (agy.state === 'stale' && hasRows) {
+    badge.textContent = '上次记录';
+    badge.className = 'status-pill';
+    badge.hidden = false;
+  } else if (agy.availability === 'logging_in') {
+    badge.textContent = '登录中…';
+    badge.className = 'status-pill syncing';
+    badge.hidden = false;
+  } else if (['not_logged_in', 'reauth_required'].includes(agy.availability)) {
+    badge.textContent = '需登录';
+    badge.className = 'status-pill';
+    badge.hidden = false;
+  } else {
+    badge.hidden = true;
+  }
+
+  const showNotice = Boolean(agy.message && hasRows);
+  $('agy-notice').hidden = !showNotice;
+  $('agy-notice-text').textContent = showNotice ? agy.message : '';
+
+  const key = JSON.stringify(rows);
+  if (key !== agyKey) {
+    agyKey = key;
+    $('agy-metrics').replaceChildren(...rows.map(metric => buildRow(metric, metric.label || metric.metric_type)));
+  }
+  $('agy-metrics').hidden = !hasRows;
+
+  const showEmpty = !hasRows;
+  $('agy-empty').hidden = !showEmpty;
+  if (showEmpty) {
+    const needsLogin = ['not_logged_in', 'reauth_required'].includes(agy.availability);
+    const needsRedetect = ['unsupported_version', 'api_key', 'probe_failed'].includes(agy.availability)
+      || (agy.availability === 'available' && ['error', 'rate_limited'].includes(agy.state));
+    $('agy-empty-copy').textContent = agy.message || (
+      agy.availability === 'detecting' ? '正在检测 Antigravity CLI…'
+      : agy.availability === 'logging_in' ? '请在浏览器完成 Google 授权，完成后自动同步。'
+      : '等待同步 Antigravity 额度'
+    );
+    $('agy-login-btn').hidden = !needsLogin;
+    $('agy-redetect-btn').hidden = !needsRedetect;
+  }
+
+  const agyFoot = hasRows ? [sources[agy.summary?.source_type] || 'CLI', lastSuccess(agy.summary)].filter(Boolean).join(' · ') : '';
+  $('agy-source').textContent = agyFoot;
+  $('agy-source').hidden = !agyFoot;
+}
+
+function renderSettings(model) {
+  const agy = model.antigravity;
+  const prefs = model.antigravityPrefs;
+  $('agy-enabled-toggle').checked = Boolean(prefs.enabled);
+  $('agy-enabled-toggle').disabled = busy || boot.phase !== 'ready';
+  $('agy-refresh-mode').value = prefs.refresh_mode || '10m';
+  $('agy-refresh-mode').disabled = busy || boot.phase !== 'ready' || !prefs.enabled;
+  $('settings-agy-redetect').disabled = busy || boot.phase !== 'ready' || !prefs.enabled;
+  $('agy-setting-status').textContent = agy
+    ? availabilityLabel(agy.availability, agy.cli_version)
+    : (prefs.enabled ? '等待本地服务' : '已关闭');
+  const notInstalled = agy && ['not_installed', 'unsupported_version'].includes(agy.availability);
+  $('agy-install-hint').hidden = !notInstalled;
+  const needsLogin = agy && ['not_logged_in', 'reauth_required'].includes(agy.availability);
+  $('settings-agy-login').hidden = !needsLogin;
+}
+
 function renderResetCredits(model = viewModel(status)) {
   const resets = model.metrics.length ? storedResets(model.resetCredits) : null;
   const stale = Boolean(resets && model.resetCredits.details_stale);
@@ -106,15 +231,23 @@ function renderResetCredits(model = viewModel(status)) {
   $('reset-credits-empty').hidden = entries.length > 0;
   $('reset-credits-times').replaceChildren(...entries);
 }
+
 function updateButtons() {
+  const model = viewModel(status);
   document.querySelectorAll('[data-action]').forEach(button => {
     const a = button.dataset.action;
-    const needsBackend = ['refresh','login','logout','open_local'].includes(a);
-    button.disabled = (busy && ['refresh','retry','login','logout'].includes(a)) || (needsBackend && boot.phase !== 'ready');
-    if (['copy','open_selected'].includes(a)) button.disabled = !qrURL;
+    const needsBackend = ['refresh', 'login', 'logout', 'open_local', 'antigravity_redetect', 'antigravity_login'].includes(a);
+    let disabled = (busy && ['refresh', 'retry', 'login', 'logout', 'antigravity_redetect', 'antigravity_login'].includes(a))
+      || (needsBackend && boot.phase !== 'ready');
+    if (a === 'antigravity_redetect' && !model.antigravityPrefs.enabled) disabled = true;
+    button.disabled = disabled;
+    if (['copy', 'open_selected'].includes(a)) button.disabled = !qrURL;
   });
+  $('agy-enabled-toggle').disabled = busy || boot.phase !== 'ready';
+  $('agy-refresh-mode').disabled = busy || boot.phase !== 'ready' || !model.antigravityPrefs.enabled;
   $('refresh-label').textContent = busy ? '处理中' : '刷新';
 }
+
 function renderUpdate() {
   const update = boot.update || {}, model = updateModel(update);
   $('update-dot').hidden = !model.pending;
@@ -138,15 +271,17 @@ function renderUpdate() {
   $('update-later').hidden = !model.pending || model.phase === 'installing';
   $('update-later').textContent = model.phase === 'downloading' ? '返回额度，后台下载' : '稍后再说';
 }
+
 function navigate(next) {
   view = next;
-  for (const id of ['home','qr','settings','diagnostics']) $(id).hidden = id !== view;
-  $('brand').hidden = view !== 'home'; $('subhead').hidden = view === 'home';
-  $('view-title').textContent = { qr:'连接副屏', settings:'设置', diagnostics:'诊断信息' }[view] || '';
+  for (const id of ['home', 'qr', 'settings', 'diagnostics']) $(id).hidden = id !== view;
+  $('subhead').hidden = view === 'home';
+  $('view-title').textContent = { qr: '连接副屏', settings: '设置', diagnostics: '诊断信息' }[view] || '';
   document.querySelector('.scroll-body').scrollTop = 0;
   if (view === 'qr') void updateQR();
   if (boot.phase === 'ready' && !busy) { nextRead = Date.now() + 15000; void readStatus(); }
 }
+
 async function updateQR(force = false) {
   const target = status?.urls?.[kind] || '';
   const key = `${kind}:${target}:${status?.healthy}:${boot.phase}`;
@@ -162,7 +297,6 @@ async function updateQR(force = false) {
     const result = await request(`qr_${kind}`);
     if (sequence !== qrSerial) return;
     if (!result.ok || !result.url || !result.svg) throw new Error(result.message || '无法生成二维码');
-    // SVG and URL are returned atomically, so a Wi-Fi change cannot mismatch them.
     qrURL = result.url; $('qr-url').textContent = qrURL;
     $('qr-image').src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(result.svg)}`;
     $('qr-image').hidden = false; $('qr-status').textContent = '';
@@ -172,22 +306,42 @@ async function updateQR(force = false) {
   }
   updateButtons();
 }
+
 async function readStatus() {
   const sequence = ++serial;
   try {
     const next = await request(['qr', 'diagnostics'].includes(view) ? 'details' : 'status');
     if (sequence !== serial) return;
-    if (!next.healthy && next.access_enabled !== false && status?.dashboard &&
-        next.account?.account_id && next.account.account_id === status.dashboard.account?.account_id) {
-      next.dashboard = status.dashboard;
+    if (!next.healthy && status?.dashboard) {
+      const keepCodex = next.access_enabled !== false
+        && next.account?.account_id
+        && next.account.account_id === status.dashboard.account?.account_id;
+      const prevAgy = status.dashboard.providers?.antigravity;
+      if (keepCodex) {
+        next.dashboard = status.dashboard;
+      } else if (prevAgy) {
+        next.dashboard = {
+          account: null,
+          state: 'empty',
+          metrics: [],
+          reset_credits: null,
+          providers: { antigravity: prevAgy },
+        };
+      }
     }
-    status = next; render();
+    status = next;
+    render();
+    // While Antigravity SWR refresh or browser login is in-flight, poll promptly until it settles.
+    if (viewModel(status).antigravitySyncing) {
+      nextRead = Math.min(nextRead, Date.now() + 2000);
+    }
   } catch (error) {
     if (sequence !== serial) return;
     status = { ...status, healthy: false, health_error: `无法连接本地服务：${String(error.message || error)}` };
     render();
   }
 }
+
 async function poll() {
   if (pollRunning) return;
   pollRunning = true;
@@ -201,36 +355,70 @@ async function poll() {
         nextRead = Date.now() + 15000; await readStatus();
       } else if (boot.phase !== 'ready') render();
       document.querySelectorAll('[data-reset]').forEach(el => {
-        const text = `重置剩余 ${resetRemaining(el.dataset.reset)}`;
+        const text = resetRemaining(el.dataset.reset) || '';
         if (el.textContent !== text) el.textContent = text;
       });
       renderResetCredits();
     }
-  } catch (error) { boot = {phase:'error', message:String(error.message || error)}; render(); }
+  } catch (error) { boot = { phase: 'error', message: String(error.message || error) }; render(); }
   finally { pollRunning = false; }
 }
-async function perform(action) {
+
+async function perform(action, payload) {
   if (busy) return;
   busy = true; ++serial; updateButtons();
   try {
-    const result = await request(action);
-    if (result.ok === false) throw new Error(result.message || '操作未成功');
-    if (action === 'logout') { status = { ...status, access_enabled: false, account: null, dashboard: null }; render(); }
+    const result = await request(action, payload);
+    if (result.ok === false && action !== 'antigravity_redetect') throw new Error(result.message || '操作未成功');
+    if (action === 'logout') {
+      // Logout only disconnects Codex; preserve Antigravity provider state intact.
+      const prevDash = status?.dashboard || {};
+      const prevProviders = prevDash.providers ? { ...prevDash.providers } : undefined;
+      if (prevProviders?.codex) {
+        prevProviders.codex = { ...prevProviders.codex, enabled: false, state: 'empty', groups: [], reset_credits: null, account_label: null };
+      }
+      status = {
+        ...status,
+        access_enabled: false,
+        account: null,
+        dashboard: {
+          ...prevDash,
+          account: null,
+          state: 'empty',
+          metrics: [],
+          reset_credits: null,
+          ...(prevProviders ? { providers: prevProviders } : {}),
+        },
+      };
+      render();
+    }
     if (action === 'retry_start') { boot.phase = 'starting'; render(); }
-    else await readStatus();
-    if (action === 'login') feedback(result.message || '登录请求已提交');
+    else if (boot.visible && !document.hidden) await readStatus();
+    if (action === 'login' || action === 'antigravity_login') feedback(result.message || '登录请求已提交');
+    if (action === 'antigravity_redetect') feedback(result.message || (result.ok ? '已检测到 Antigravity CLI' : '未检测到可用的 Antigravity CLI'));
+    if (action === 'antigravity_settings') feedback('Antigravity 设置已更新');
     if (action === 'refresh') {
       const credits = viewModel(status).resetCredits;
-      feedback(credits?.details_stale || storedResets(credits)?.unknown
-        ? '额度已同步，存储重置明细待同步' : '额度已同步');
+      feedback(result.message && result.results?.length > 1
+        ? result.message
+        : (credits?.details_stale || storedResets(credits)?.unknown
+          ? '额度已同步，存储重置明细待同步' : '额度已同步'));
     }
-  } catch (error) { feedback(String(error.message || error)); if (boot.phase === 'ready') await readStatus(); }
-  finally { busy = false; nextRead = action === 'retry_start' ? 0 : Date.now() + 15000; updateButtons(); }
+  } catch (error) { feedback(String(error.message || error)); if (boot.phase === 'ready' && boot.visible && !document.hidden) await readStatus(); }
+  finally {
+    busy = false;
+    const fast = viewModel(status).antigravitySyncing;
+    nextRead = action === 'retry_start' ? 0 : Date.now() + (fast ? 2000 : 15000);
+    updateButtons();
+  }
 }
+
 function confirmAction(action) {
   const quitting = action === 'quit';
   $('confirm-title').textContent = quitting ? '退出 Token BI？' : '退出当前账号？';
-  $('confirm-copy').textContent = quitting ? '副屏将停止更新，重新打开 App 后恢复。' : '仅解除 Token BI 的账号接入，不会退出 Codex、CLI 或网页账号。';
+  $('confirm-copy').textContent = quitting
+    ? '副屏将停止更新，重新打开 App 后恢复。'
+    : '仅解除 Token BI 的 Codex 账号接入，不影响本机 Codex 登录态及 Antigravity 额度展示。';
   $('confirm-button').textContent = quitting ? '退出' : '退出账号';
   $('confirm-button').onclick = async () => {
     $('confirm-dialog').close();
@@ -239,6 +427,7 @@ function confirmAction(action) {
   };
   $('confirm-dialog').showModal();
 }
+
 async function handleAction(action) {
   if (action === 'qr' || action === 'settings' || action === 'diagnostics') return navigate(action);
   if (action === 'back') return navigate(view === 'diagnostics' ? 'settings' : 'home');
@@ -252,15 +441,28 @@ async function handleAction(action) {
     if (!native) feedback('预览模式，不打开真实看板');
     return;
   }
-  if (action === 'retry') return perform(boot.phase === 'error' || status?.healthy === false || status?.running === false ? 'retry_start' : ['reauth_required', 'source_changed'].includes(viewModel(status).state) ? 'login' : 'refresh');
-  if (action === 'refresh' || action === 'login') return perform(action);
+  if (action === 'retry') return perform(
+    boot.phase === 'error' || status?.healthy === false || status?.running === false
+      ? 'retry_start'
+      : ['reauth_required', 'source_changed'].includes(viewModel(status).state) ? 'login' : 'refresh',
+  );
+  if (['refresh', 'login', 'antigravity_redetect', 'antigravity_login'].includes(action)) return perform(action);
 }
+
 document.addEventListener('click', event => {
   const segment = event.target.closest('[data-kind]');
   if (segment) { kind = segment.dataset.kind; void updateQR(); return; }
   const button = event.target.closest('[data-action]');
   if (button && !button.disabled) handleAction(button.dataset.action).catch(error => feedback(String(error.message || error)));
 });
+
+$('agy-enabled-toggle').addEventListener('change', event => {
+  void perform('antigravity_settings', { enabled: Boolean(event.target.checked) });
+});
+$('agy-refresh-mode').addEventListener('change', event => {
+  void perform('antigravity_settings', { refresh_mode: event.target.value });
+});
+
 $('toggle-notes').addEventListener('click', () => {
   $('notes-copy').hidden = !$('notes-copy').hidden;
   $('toggle-notes').textContent = $('notes-copy').hidden ? '展开' : '收起';
@@ -269,7 +471,7 @@ $('toggle-notes').addEventListener('click', () => {
 $('update-later').addEventListener('click', () => navigate('home'));
 $('update-action').addEventListener('click', async () => {
   $('update-action').disabled = true;
-  try { await invoke('update_action', {action: updateModel(boot.update).action}); await poll(); }
+  try { await invoke('update_action', { action: updateModel(boot.update).action }); await poll(); }
   catch (error) { feedback(String(error.message || error)); renderUpdate(); }
 });
 document.addEventListener('keydown', event => {

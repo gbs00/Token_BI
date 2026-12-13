@@ -601,3 +601,30 @@ def test_account_fingerprint_invalidates_memory_and_disk_cache(container):
     container.account_service._write_accounts([changed])
     assert coordinator.get_dashboard().metrics == []
     assert not store.snapshot_path.exists()
+
+
+def test_codex_clear_and_disconnect_do_not_cancel_inflight_antigravity(container, agy_stub, monkeypatch):
+    sync = container.antigravity_sync_coordinator
+    monkeypatch.setattr(sync, "_connector", agy_stub)
+    started, release = threading.Event(), threading.Event()
+
+    def blocked():
+        started.set()
+        assert release.wait(2)
+        return agy_stub.fetch_usage.return_value
+
+    agy_stub.fetch_usage.side_effect = blocked
+    sync.update_preferences(enabled=True)
+    assert started.wait(1)
+    try:
+        container.usage_sync_coordinator.clear()
+        container.usage_sync_coordinator.disconnect()
+        assert sync.get_snapshot().syncing
+    finally:
+        release.set()
+    assert sync.refresh().state == PageState.READY
+    cached = container.antigravity_snapshot_store.snapshot_path.read_bytes()
+    container.usage_sync_coordinator.clear()
+    assert container.antigravity_snapshot_store.snapshot_path.read_bytes() == cached
+    assert container.get_aggregated_dashboard().providers["antigravity"].state == PageState.READY
+    agy_stub.fetch_usage.assert_called_once()

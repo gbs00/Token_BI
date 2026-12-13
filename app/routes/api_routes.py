@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import os
+import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.models.account import AccountStatus, CreateAccountRequest
-from app.models.usage_snapshot import PageState
+from app.models.usage_snapshot import DashboardPayload, PageState
+from app.services.provider_prefs import RefreshMode
 from app.services.usage_connectors import mask_identity
 from app.http_access import allows_local_management
 
@@ -30,17 +34,81 @@ def require_api_access(request: Request) -> None:
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_access)])
 MAIN_SERVICE_MARKER = "token-bi-main-service"
+_REFRESH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="token-bi-refresh")
 
 
-def _public_dashboard(payload) -> dict:
-    result = payload.model_dump(mode="json")
-    if payload.account is not None:
-        result["account"] = {
-            "account_id": payload.account.account_id,
-            "masked_email": mask_identity(payload.account.masked_email),
-            "status": payload.account.status.value,
-        }
+class AntigravitySettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: Optional[StrictBool] = None
+    refresh_mode: Optional[RefreshMode] = None
+
+
+# Explicit nested includes keep future internal fields private by default.
+_SUMMARY = {"updated_at", "last_attempt_at", "last_success_at", "next_sync_at",
+            "source_type", "source_detail", "connector_name", "is_estimated"}
+_METRICS = {"__all__": {"metric_type", "label", "key", "group_id", "remaining_pct", "reset_at",
+                        "window_seconds", "window_minutes", "source_type", "source_detail"}}
+_RESETS = {"available_count", "expires_at", "details_stale", "details_updated_at"}
+_PROVIDER = {
+    "provider_id": True, "label": True, "state": True, "availability": True, "enabled": True,
+    "syncing": True, "message": True, "account_label": True, "cli_version": True, "refresh_mode": True,
+    "summary": _SUMMARY, "reset_credits": _RESETS,
+    "groups": {"__all__": {"group_id": True, "label": True, "metrics": _METRICS}},
+}
+_DASHBOARD = {
+    "account": {"account_id", "masked_email", "status"}, "state": True, "message": True,
+    "summary": _SUMMARY, "metrics": _METRICS, "reset_credits": _RESETS,
+    "detail_links": {"__all__": {"label", "url", "requires_same_account_login"}},
+    "providers": {"codex": _PROVIDER, "antigravity": _PROVIDER},
+}
+
+
+def _public_dashboard(payload: DashboardPayload) -> dict:
+    result = payload.model_dump(mode="json", include=_DASHBOARD)
+    if result["account"]:
+        result["account"]["masked_email"] = mask_identity(result["account"]["masked_email"])
+    for provider in result["providers"].values():
+        if provider["account_label"]:
+            provider["account_label"] = mask_identity(provider["account_label"])
+    # Strings from local snapshots are not trusted paths or arbitrary links.
+    result["detail_links"] = [
+        link for link in result["detail_links"]
+        if link["url"] == "https://chatgpt.com/codex/cloud/settings/analytics#usage"
+    ]
+    _filter_public_text(result)
     return result
+
+
+def _is_forbidden_public_text(key: str, value: str) -> bool:
+    if re.search(r"[\\\r\n{}]|bearer |access_token|identity_key|[a-f0-9]{64}", value, re.I):
+        return True
+    if "@" in value and key not in {"masked_email", "account_label"}:
+        return True
+    if "/" in value:
+        if key != "label":
+            return True
+        # Allow clean display labels like "Claude/GPT · 5h", but reject any path-like string.
+        if (
+            value.count("/") > 1
+            or re.search(r"(?:^|[\s'\"(:~.])/", value)
+            or re.search(r"/(?:$|\s|\.|[^A-Za-z0-9])", value)
+        ):
+            return True
+    return False
+
+
+def _filter_public_text(fields: dict) -> None:
+    for key, value in fields.items():
+        if isinstance(value, dict):
+            _filter_public_text(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    _filter_public_text(item)
+        elif isinstance(value, str) and key != "url":
+            if _is_forbidden_public_text(key, value):
+                fields[key] = None
 
 
 @router.get("/accounts")
@@ -72,29 +140,31 @@ def health(request: Request) -> dict:
 
 
 @router.get("/runtime-status")
-def runtime_status(request: Request) -> dict:
+def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = False) -> dict:
     container = request.app.state.container
-    cached = container.usage_sync_coordinator.get_dashboard()
-    account = cached.account
+    cached = container.get_aggregated_dashboard(viewer=viewer, trigger_swr=swr)
+    dashboard = _public_dashboard(cached)
+    summary = dashboard["summary"]
     usage = {
-            "state": cached.state.value,
-            "message": cached.message,
-            "has_data": bool(cached.metrics),
-            "updated_at": cached.summary.last_success_at or cached.summary.updated_at,
-            "source_updated_at": cached.summary.updated_at,
-            "last_attempt_at": cached.summary.last_attempt_at,
-            "next_sync_at": cached.summary.next_sync_at,
-            "source_type": cached.summary.source_type,
-            "source_detail": cached.summary.source_detail,
-            "connector_name": cached.summary.connector_name,
-        }
+        "state": dashboard["state"],
+        "message": dashboard["message"],
+        "has_data": bool(cached.metrics),
+        "updated_at": summary["last_success_at"] or summary["updated_at"],
+        "source_updated_at": summary["updated_at"],
+        "last_attempt_at": summary["last_attempt_at"],
+        "next_sync_at": summary["next_sync_at"],
+        "source_type": summary["source_type"],
+        "source_detail": summary["source_detail"],
+        "connector_name": summary["connector_name"],
+    }
     return {
         "ok": True,
         "service": MAIN_SERVICE_MARKER,
         "pid": os.getpid(),
-        "account": account.model_dump(mode="json") if account is not None else None,
+        "account": dashboard["account"],
         "usage": usage,
-        "dashboard": _public_dashboard(cached),
+        "dashboard": dashboard,
+        "provider_prefs": container.antigravity_sync_coordinator.preferences(),
         "access_enabled": container.account_service.access_state()[0],
     }
 
@@ -102,7 +172,7 @@ def runtime_status(request: Request) -> dict:
 @router.get("/dashboard")
 def get_dashboard(request: Request, account_id: Optional[str] = None) -> dict:
     container = request.app.state.container
-    payload = container.usage_sync_coordinator.get_dashboard(account_id=account_id)
+    payload = container.get_aggregated_dashboard(account_id=account_id, viewer="dashboard")
     return _public_dashboard(payload)
 
 
@@ -264,6 +334,7 @@ def minimize_account_worker(request: Request, account_id: str) -> dict:
 @router.get("/diagnostics")
 def diagnostics(request: Request) -> dict:
     container = request.app.state.container
+    agy = container.antigravity_sync_coordinator.get_snapshot()
     web_available = container.web_session_service.available()
     connector_names = {connector.name for connector in container.usage_connector_manager.connectors}
     oauth_connector = next(
@@ -323,6 +394,16 @@ def diagnostics(request: Request) -> dict:
             "next_step": "未检测到 Codex CLI 时，Token BI 会跳过 CLI RPC 并尝试下一条数据源。",
         },
         {
+            "code": "antigravity_cli_available",
+            "title": "Antigravity CLI",
+            "severity": "ok" if agy.availability == "available" else (
+                "info" if agy.availability in {"disabled", "detecting", "not_installed"} else "warning"
+            ),
+            "availability": agy.availability,
+            "cli_version": agy.cli_version,
+            "next_step": "如需查看额度，请安装 agy 1.5.22 或更高版本，使用 Google OAuth 登录后重新检测。",
+        },
+        {
             "code": "oauth_connector_ready",
             "title": "OAuth 数据源",
             "severity": "ok"
@@ -354,8 +435,73 @@ def diagnostics(request: Request) -> dict:
     return {"items": items}
 
 
+@router.post("/providers/antigravity/settings")
+def antigravity_settings(request: Request, body: AntigravitySettings) -> dict:
+    coordinator = request.app.state.container.antigravity_sync_coordinator
+    try:
+        snapshot = coordinator.update_preferences(body.enabled, body.refresh_mode)
+    except OSError:
+        raise HTTPException(status_code=500, detail="无法保存 Antigravity 设置。") from None
+    return {"ok": True, "provider_prefs": coordinator.preferences(), "provider": snapshot.model_dump(mode="json")}
+
+
+@router.post("/providers/antigravity/redetect")
+def antigravity_redetect(request: Request) -> dict:
+    snapshot = request.app.state.container.antigravity_sync_coordinator.redetect()
+    detected = snapshot.availability == "available"
+    synced = detected and snapshot.state == PageState.READY and any(g.metrics for g in snapshot.groups)
+    if not snapshot.enabled:
+        msg = "Antigravity 已关闭，请先开启后再检测。"
+    elif synced:
+        msg = "已检测到 Antigravity CLI 并同步最新额度。"
+    elif detected:
+        msg = snapshot.message or "已检测到 Antigravity CLI（保留退避/上次记录）。"
+    else:
+        msg = snapshot.message or "未检测到可用的 Antigravity CLI。"
+    return {
+        "ok": detected,
+        "detected": detected,
+        "synced": synced,
+        "message": msg,
+        "provider": snapshot.model_dump(mode="json", include=_PROVIDER),
+    }
+
+
+@router.post("/providers/antigravity/login")
+def antigravity_login(request: Request) -> dict:
+    started = request.app.state.container.antigravity_sync_coordinator.trigger_login()
+    return {
+        "ok": started,
+        "message": "已启动 Antigravity 登录，完成后将自动同步。" if started else "未能启动登录，请检查 CLI 或等待当前登录完成。",
+    }
+
+
 @router.post("/dashboard/refresh")
 def refresh_dashboard(request: Request, account_id: Optional[str] = None) -> dict:
     container = request.app.state.container
-    payload = container.usage_sync_coordinator.refresh(account_id=account_id)
-    return _public_dashboard(payload)
+    agy = container.antigravity_sync_coordinator
+    previous = agy.get_snapshot().summary.last_success_at
+    failures = set()
+    # Let both coordinators join their respective in-flight jobs independently.
+    pending = _REFRESH_POOL.submit(agy.refresh)
+    try:
+        container.usage_sync_coordinator.refresh(account_id=account_id)
+    except Exception:
+        failures.add("codex")
+    try:
+        pending.result()
+    except Exception:
+        failures.add("antigravity")
+    payload = container.get_aggregated_dashboard(account_id=account_id)
+    result = _public_dashboard(payload)
+    summaries = {}
+    for name, provider in result["providers"].items():
+        ok = (name not in failures and provider["state"] == PageState.READY.value
+              and any(group["metrics"] for group in provider["groups"]))
+        summaries[name] = {
+            "ok": ok, "state": provider["state"], "availability": provider["availability"],
+            "message": provider["message"] if name not in failures else "本次同步失败。",
+            "cached": bool(ok and name == "antigravity" and previous == payload.providers[name].summary.last_success_at),
+        }
+    result["refresh_results"] = summaries
+    return result

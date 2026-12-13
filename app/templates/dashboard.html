@@ -4,31 +4,52 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="Token BI" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="theme-color" content="#101720" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f8f8fa" />
     <link rel="manifest" href="{{ url_for('static', path='site.webmanifest') }}" />
     <title>Token BI 额度看板</title>
     <script>
       (function () {
-        var requested = new URLSearchParams(window.location.search).get("theme");
-        var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
-        document.documentElement.className = requested === "light" || (!requested && prefersLight)
-          ? "theme-light"
-          : "theme-dark";
+        var search = window.location.search || "";
+        var match = search.match(/[?&]theme=(light|dark)(?:&|$)/);
+        var requested = match ? match[1] : "";
+        var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+        function applyTheme() {
+          var isDark = requested === "dark" || (!requested && Boolean(mq && mq.matches));
+          document.documentElement.className = isDark ? "theme-dark" : "theme-light";
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", isDark ? "#1e1f23" : "#f8f8fa");
+        }
+        applyTheme();
+        if (!requested && mq) {
+          if (mq.addEventListener) mq.addEventListener("change", applyTheme);
+          else if (mq.addListener) mq.addListener(applyTheme);
+        }
       })();
     </script>
-    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v=20260913-fit-viewport" />
+    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v=20261213-clam-multi" />
   </head>
-  <body data-dashboard-account-id="{{ selected_account_id or '' }}">
+  <body
+    data-dashboard-account-id="{{ selected_account_id or '' }}"
+    data-agy-icon-url="{{ url_for('static', path='img/provider-antigravity.png') }}"
+  >
     {% set source_labels = {
       'oauth': 'OAuth',
       'cli_rpc': 'CLI RPC',
+      'cli': 'CLI',
       'web_session': 'Web Session',
       'dom_fallback': 'Web 页面兼容',
       'local_snapshot': '本地测试数据'
     } %}
+    {% set agy_provider = dashboard.providers.get('antigravity') if dashboard.providers else none %}
+    {% set show_agy = agy_provider is not none and agy_provider.enabled and agy_provider.availability not in ['disabled', 'not_installed'] %}
+    {% set has_codex = dashboard.metrics|length > 0 %}
+    {% set has_agy_metrics = show_agy and agy_provider.groups|length > 0 %}
+    {% set visible_provider_count = (1 if (has_codex or not show_agy) else 0) + (1 if show_agy else 0) %}
+
     <div class="dashboard-shell">
       <header class="topbar">
         <div class="topbar-inner">
@@ -38,14 +59,14 @@
               <div class="account-name" data-account-name>
                 {{ dashboard.account.masked_email if dashboard.account else '未登录' }}
               </div>
-              <div class="meta-label">当前账号</div>
+              <div class="meta-label">Token BI</div>
             </div>
           </div>
 
           <div class="info-block source-block" aria-label="数据源">
             <div class="meta-label">数据源</div>
             <div class="info-value">
-              <span class="health-dot state-{{ dashboard.state.value }}" data-source-dot aria-hidden="true"></span>
+              <span class="health-dot state-{{ dashboard.state }}" data-source-dot aria-hidden="true"></span>
               <span data-source-label>{{ source_labels.get(dashboard.summary.source_type, '等待同步') }}</span>
               <span class="info-detail" data-source-detail>
                 {% if dashboard.summary.source_detail and dashboard.summary.source_detail != 'unknown' %}
@@ -53,7 +74,7 @@
                 {% elif dashboard.summary.updated_at %}
                   已连接
                 {% else %}
-                  待检查
+                  待同步
                 {% endif %}
               </span>
             </div>
@@ -65,14 +86,14 @@
             <div
               class="meta-label last-sync-label"
               data-last-sync
-              {% if dashboard.summary.last_success_at or dashboard.summary.updated_at %}data-updated-at="{{ (dashboard.summary.last_success_at or dashboard.summary.updated_at).isoformat() }}"{% endif %}
+              {% if dashboard.summary.last_success_at or dashboard.summary.updated_at %}data-updated-at="{{ dashboard.summary.last_success_at or dashboard.summary.updated_at }}"{% endif %}
             >
               {{ '最近同步：刚刚' if dashboard.summary.last_success_at or dashboard.summary.updated_at else '等待首次同步' }}
             </div>
           </div>
 
           <button class="sync-button" type="button" data-refresh-link>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 7v5h-5" /><path d="M19 12a7 7 0 1 1-2-5" /></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M20 7v5h-5" /><path d="M19 12a7 7 0 1 1-2-5" /></svg>
             <span data-refresh-label>同步额度</span>
           </button>
         </div>
@@ -83,65 +104,113 @@
           <div class="message-banner" data-message-banner>{{ dashboard.message }}</div>
         {% endif %}
 
-        {% if dashboard.metrics %}
-          <section class="quota-grid{% if dashboard.metrics|length == 1 %} single{% endif %}" data-metric-list>
-            {% for metric in dashboard.metrics %}
-              {% set remaining = metric.remaining_pct if metric.remaining_pct is not none else 0 %}
-              {% set ring_circumference = 263.89378290154264 %}
-              {% set metric_offset = ring_circumference * (100 - remaining) / 100 %}
-              {% if metric.remaining_pct is none %}
-                {% set metric_tier = 'tier-unknown' %}
-              {% elif remaining > 75 %}
-                {% set metric_tier = 'tier-75-plus' %}
-              {% elif remaining > 50 %}
-                {% set metric_tier = 'tier-50-75' %}
-              {% elif remaining > 25 %}
-                {% set metric_tier = 'tier-25-50' %}
-              {% else %}
-                {% set metric_tier = 'tier-25-below' %}
-              {% endif %}
-              <article class="quota-card metric-card metric-{{ metric.metric_type }} {{ metric_tier }}" data-metric-card="{{ metric.metric_type }}">
-                <div class="quota-head"><h2 data-metric-title>{{ metric.label }}</h2></div>
-                <div class="quota-body">
-                  <div
-                    class="metric-radial"
-                    data-metric-radial
-                    role="progressbar"
-                    aria-label="{{ metric.label }}剩余 {{ metric.remaining_pct if metric.remaining_pct is not none else '未知' }}%"
-                    aria-valuemin="0"
-                    aria-valuemax="100"
-                    {% if metric.remaining_pct is not none %}aria-valuenow="{{ metric.remaining_pct }}"{% endif %}
-                  >
-                    <svg class="metric-radial-svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false">
-                      <circle class="metric-ring-track" cx="50" cy="50" r="42" />
-                      <circle
-                        class="metric-ring-value"
-                        data-metric-ring-value
-                        cx="50"
-                        cy="50"
-                        r="42"
-                        stroke-dasharray="{{ ring_circumference }}"
-                        stroke-dashoffset="{{ metric_offset }}"
-                      />
+        {% if has_codex or show_agy %}
+          <section
+            class="provider-grid{% if not show_agy %} single{% endif %}"
+            data-provider-grid
+          >
+            <!-- Codex Card -->
+            <article class="provider-section" data-provider-card="codex" aria-label="Codex 额度">
+              <div class="provider-head">
+                <div class="provider-title-wrap">
+                  <span class="provider-icon" aria-hidden="true">
+                    <svg viewBox="29 29 122 122" width="18" height="18" fill="currentColor">
+                      <path d="M75.91 73.628V62.232c0-.96.36-1.68 1.199-2.16l22.912-13.194c3.119-1.8 6.838-2.639 10.676-2.639 14.394 0 23.511 11.157 23.511 23.032 0 .839 0 1.799-.12 2.758l-23.752-13.914c-1.439-.84-2.879-.84-4.318 0L75.91 73.627Zm53.499 44.383v-27.23c0-1.68-.72-2.88-2.159-3.719L97.142 69.55l9.836-5.638c.839-.48 1.559-.48 2.399 0l22.912 13.195c6.598 3.839 11.035 11.995 11.035 19.912 0 9.116-5.397 17.513-13.915 20.992v.001Zm-60.577-23.99-9.836-5.758c-.84-.48-1.2-1.2-1.2-2.16v-26.39c0-12.834 9.837-22.55 23.152-22.55 5.039 0 9.716 1.679 13.676 4.678L70.993 55.516c-1.44.84-2.16 2.039-2.16 3.719v34.787-.002Zm21.173 12.234L75.91 98.339V81.546l14.095-7.917 14.094 7.917v16.793l-14.094 7.916Zm9.056 36.467c-5.038 0-9.716-1.68-13.675-4.678l23.631-13.676c1.439-.839 2.159-2.038 2.159-3.718V85.863l9.956 5.757c.84.48 1.2 1.2 1.2 2.16v26.389c0 12.835-9.957 22.552-23.27 22.552v.001Zm-28.43-26.75L47.72 102.778c-6.599-3.84-11.036-11.996-11.036-19.913 0-9.236 5.518-17.513 14.034-20.992v27.35c0 1.68.72 2.879 2.16 3.718l29.989 17.393-9.837 5.638c-.84.48-1.56.48-2.399 0Zm-1.318 19.673c-13.555 0-23.512-10.196-23.512-22.792 0-.959.12-1.919.24-2.879l23.63 13.675c1.44.84 2.88.84 4.32 0l30.108-17.392v11.395c0 .96-.361 1.68-1.2 2.16l-22.912 13.194c-3.119 1.8-6.837 2.639-10.675 2.639Zm29.748 14.274c14.515 0 26.63-10.316 29.39-23.991 13.434-3.479 22.071-16.074 22.071-28.91 0-8.396-3.598-16.553-10.076-22.43.6-2.52.96-5.039.96-7.557 0-17.153-13.915-29.99-29.989-29.99-3.239 0-6.358.48-9.477 1.56-5.398-5.278-12.835-8.637-20.992-8.637-14.515 0-26.63 10.316-29.39 23.991-13.434 3.48-22.07 16.074-22.07 28.91 0 8.396 3.598 16.553 10.075 22.431-.6 2.519-.96 5.038-.96 7.556 0 17.154 13.915 29.989 29.99 29.989 3.238 0 6.357-.479 9.476-1.559 5.397 5.278 12.835 8.637 20.992 8.637Z"/>
                     </svg>
-                    <div class="metric-radial-inner">
-                      <strong class="num" data-metric-percent>{% if metric.remaining_pct is not none %}{{ metric.remaining_pct }}%{% else %}--{% endif %}</strong>
-                      <span>剩余额度</span>
-                    </div>
-                  </div>
+                  </span>
+                  <h2 class="provider-name">Codex</h2>
+                  <span class="provider-tag" data-provider-tag="codex">{{ dashboard.account.masked_email if dashboard.account else '未连接' }}</span>
                 </div>
-                <div class="reset-row">
-                  <span>重置剩余</span>
-                  <strong
-                    class="reset-time num"
-                    data-reset-copy
-                    {% if metric.reset_at %}data-reset-at="{{ metric.reset_at.isoformat() }}"{% endif %}
-                  >
-                    {{ '计算中' if metric.reset_at else '未知' }}
-                  </strong>
+                <span class="provider-badge" data-provider-badge="codex" {% if dashboard.state != 'stale' %}hidden{% endif %}>上次记录</span>
+              </div>
+              <div class="quota-group-card" data-provider-body="codex">
+                {% if has_codex %}
+                  <div class="quota-rows" data-provider-rows="codex">
+                    {% for metric in dashboard.metrics %}
+                      {% set remaining = metric.remaining_pct %}
+                      {% if remaining is none %}
+                        {% set tone = 'tone-unknown' %}
+                      {% elif remaining <= 10 %}
+                        {% set tone = 'tone-critical' %}
+                      {% elif remaining <= 25 %}
+                        {% set tone = 'tone-warn' %}
+                      {% else %}
+                        {% set tone = 'tone-normal' %}
+                      {% endif %}
+                      {% set row_label = '5h' if metric.metric_type == 'session' else ('7d' if metric.metric_type == 'weekly' else metric.label) %}
+                      <div class="quota-row {{ tone }}" data-metric-key="codex:codex:{{ metric.metric_type }}" data-metric-card="{{ metric.metric_type }}">
+                        <span class="row-label" data-metric-title>{{ row_label }}</span>
+                        <span class="row-countdown num" data-reset-copy {% if metric.reset_at %}data-reset-at="{{ metric.reset_at }}"{% endif %}>{{ '计算中' if metric.reset_at else '' }}</span>
+                        <div class="row-track" aria-hidden="true">
+                          <div class="row-fill{% if remaining is not none and remaining > 0 and remaining <= 10 %} is-dot{% endif %}" style="width: {{ remaining if remaining is not none else 0 }}%;"></div>
+                        </div>
+                        <span class="row-pct num" data-metric-percent>{% if remaining is not none %}{{ remaining }}%{% else %}—{% endif %}</span>
+                      </div>
+                    {% endfor %}
+                  </div>
+                  {% if dashboard.reset_credits and dashboard.reset_credits.available_count > 0 %}
+                    <div class="card-resets" data-reset-credits>
+                      <span>存储重置</span>
+                      <span class="card-resets-times num">计算中</span>
+                    </div>
+                  {% endif %}
+                {% else %}
+                  <div class="provider-empty-inline">
+                    <span>未连接 Codex 账号，请在 Mac 端登录后查看额度。</span>
+                  </div>
+                {% endif %}
+              </div>
+            </article>
+
+            {% if show_agy %}
+              <!-- Antigravity Card -->
+              <article class="provider-section" data-provider-card="antigravity" aria-label="Antigravity 额度">
+                <div class="provider-head">
+                  <div class="provider-title-wrap">
+                    <span class="provider-icon" aria-hidden="true">
+                      <img src="{{ url_for('static', path='img/provider-antigravity.png') }}" width="18" height="18" alt="" />
+                    </span>
+                    <h2 class="provider-name">Antigravity</h2>
+                    <span class="provider-tag" data-provider-tag="antigravity">{{ agy_provider.account_label or 'CLI' }}</span>
+                  </div>
+                  <span class="provider-badge" data-provider-badge="antigravity" {% if not agy_provider.syncing and agy_provider.state != 'stale' %}hidden{% endif %}>
+                    {{ '更新中…' if agy_provider.syncing else ('上次记录' if agy_provider.state == 'stale' else '') }}
+                  </span>
+                </div>
+                <div class="quota-group-card" data-provider-body="antigravity">
+                  {% if has_agy_metrics %}
+                    <div class="quota-rows" data-provider-rows="antigravity">
+                      {% for group in agy_provider.groups %}
+                        {% for metric in group.metrics %}
+                          {% set remaining = metric.remaining_pct %}
+                          {% if remaining is none %}
+                            {% set tone = 'tone-unknown' %}
+                          {% elif remaining <= 10 %}
+                            {% set tone = 'tone-critical' %}
+                          {% elif remaining <= 25 %}
+                            {% set tone = 'tone-warn' %}
+                          {% else %}
+                            {% set tone = 'tone-normal' %}
+                          {% endif %}
+                          <div class="quota-row {{ tone }}" data-metric-key="{{ metric.key or ('antigravity:' ~ group.group_id ~ ':' ~ metric.metric_type) }}">
+                            <span class="row-label" data-metric-title>{{ metric.label }}</span>
+                            <span class="row-countdown num" data-reset-copy {% if metric.reset_at %}data-reset-at="{{ metric.reset_at }}"{% endif %}>{{ '计算中' if metric.reset_at else '' }}</span>
+                            <div class="row-track" aria-hidden="true">
+                              <div class="row-fill{% if remaining is not none and remaining > 0 and remaining <= 10 %} is-dot{% endif %}" style="width: {{ remaining if remaining is not none else 0 }}%;"></div>
+                            </div>
+                            <span class="row-pct num" data-metric-percent>{% if remaining is not none %}{{ remaining }}%{% else %}—{% endif %}</span>
+                          </div>
+                        {% endfor %}
+                      {% endfor %}
+                    </div>
+                  {% else %}
+                    <div class="provider-empty-inline">
+                      <span>{{ agy_provider.message or '等待同步 Antigravity 额度' }}</span>
+                    </div>
+                  {% endif %}
                 </div>
               </article>
-            {% endfor %}
+            {% endif %}
           </section>
         {% else %}
           <div class="empty-state" data-empty-state>
@@ -153,6 +222,6 @@
     </div>
 
     <div class="toast" data-toast role="status" aria-live="polite"></div>
-    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20260913-fit-viewport"></script>
+    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261213-clam-multi"></script>
   </body>
 </html>

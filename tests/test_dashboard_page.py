@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from app.models.account import AccountRecord, AccountStatus
-
-
-RING_CIRCUMFERENCE = 263.89378290154264
+from app.models.usage_snapshot import DashboardSummary, MetricCard, PageState, ProviderSnapshot, QuotaGroup
 
 
 def _write_active_account_with_snapshot(app, account_id: str, email: str, session_pct: int, weekly_pct: int) -> None:
@@ -117,7 +114,7 @@ def test_dashboard_directly_displays_masked_account_without_switcher(app) -> Non
     assert "data-account-pill" in html
 
 
-def test_dashboard_sync_button_replaces_refresh_copy_and_uses_radial_cards(app) -> None:
+def test_dashboard_sync_button_and_clam_grouped_provider_cards(app) -> None:
     _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 86, 72)
 
     response = TestClient(app).get("/dashboard")
@@ -126,22 +123,24 @@ def test_dashboard_sync_button_replaces_refresh_copy_and_uses_radial_cards(app) 
     html = response.text
     assert "同步额度" in html
     assert ">Refresh<" not in html
-    assert 'class="metric-radial"' in html
-    assert "progress-fill" not in html
+    assert 'data-provider-card="codex"' in html
+    assert 'class="quota-group-card"' in html
+    assert 'class="row-track"' in html
+    assert 'class="row-fill"' in html
 
 
-def test_dashboard_renders_weekly_only_quota_without_session_card(app) -> None:
+def test_dashboard_renders_weekly_only_quota_without_session_row(app) -> None:
     _write_active_account_with_weekly_only_snapshot(app, "acc_real", "8754****@qq.com", 89)
 
     response = TestClient(app).get("/dashboard")
 
     assert response.status_code == 200
     html = response.text
-    assert "周额度" in html
+    assert 'data-metric-card="weekly"' in html
+    assert 'data-metric-card="session"' not in html
+    assert ">7d<" in html
     assert "89%" in html
-    assert "5h 额度" not in html
-    assert "Reset time unavailable" not in html
-    assert 'class="quota-grid single"' in html
+    assert 'class="provider-grid single"' in html
 
 
 def test_dashboard_api_filters_unknown_windows_and_normalizes_quota_labels(app) -> None:
@@ -180,79 +179,83 @@ def test_dashboard_api_filters_unknown_windows_and_normalizes_quota_labels(app) 
     assert "Primary window" not in json.dumps(payload, ensure_ascii=False)
 
 
-def test_dashboard_markup_uses_radial_quota_cards_without_outer_percent_or_progress(app) -> None:
-    _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 84, 61)
+def test_dashboard_renders_both_codex_and_antigravity_with_official_assets(app) -> None:
+    _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 93, 83)
+    agy = ProviderSnapshot(
+        provider_id="antigravity",
+        label="Antigravity",
+        state=PageState.READY,
+        availability="available",
+        enabled=True,
+        account_label="demo****@example.com",
+        cli_version="1.5.30",
+        summary=DashboardSummary(source_type="cli", source_detail="agy_usage_json"),
+        groups=[
+            QuotaGroup(
+                group_id="gemini",
+                label="Gemini",
+                metrics=[
+                    MetricCard(metric_type="session", key="antigravity:gemini:session", group_id="gemini", label="Gemini · 5h", remaining_pct=97),
+                    MetricCard(metric_type="weekly", key="antigravity:gemini:weekly", group_id="gemini", label="Gemini · 7d", remaining_pct=2),
+                ],
+            ),
+            QuotaGroup(
+                group_id="claude_gpt",
+                label="Claude/GPT",
+                metrics=[
+                    MetricCard(metric_type="session", key="antigravity:claude_gpt:session", group_id="claude_gpt", label="Claude/GPT · 5h", remaining_pct=100),
+                    MetricCard(metric_type="weekly", key="antigravity:claude_gpt:weekly", group_id="claude_gpt", label="Claude/GPT · 7d", remaining_pct=100),
+                ],
+            ),
+        ],
+    )
+    app.state.container.antigravity_sync_coordinator._current = agy
 
     response = TestClient(app).get("/dashboard")
 
     assert response.status_code == 200
     html = response.text
-    assert "metric-radial" in html
-    assert "metric-radial-svg" in html
-    assert "data-metric-ring-value" in html
-    assert "pathLength" not in html
-    assert f'stroke-dasharray="{RING_CIRCUMFERENCE}"' in html
-    assert html.count("data-metric-percent") == 2
-    assert "metric-value" not in html
-    assert "metric-suffix" not in html
-    assert "progress-track" not in html
-    assert "Remaining usage window" not in html
-    assert "Reset time unavailable" not in html
+    assert 'data-provider-card="codex"' in html
+    assert 'data-provider-card="antigravity"' in html
+    assert "provider-antigravity.png" in html
+    assert "Gemini · 5h" in html
+    assert "Gemini · 7d" in html
+    assert "Claude/GPT · 5h" in html
+    assert "Claude/GPT · 7d" in html
+    assert "tone-critical" in html
+    assert "is-dot" in html
+    assert 'class="provider-grid single"' not in html
 
 
-def test_dashboard_ring_ratio_uses_real_svg_circumference_for_legacy_safari(app) -> None:
-    _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 92, 99)
-
-    response = TestClient(app).get("/dashboard")
-
-    assert response.status_code == 200
-    html = response.text
-    offsets = [float(value) for value in re.findall(r'stroke-dashoffset="([0-9.]+)"', html)]
-    assert len(offsets) == 2
-    assert abs(offsets[0] - RING_CIRCUMFERENCE * 0.08) < 0.001
-    assert abs(offsets[1] - RING_CIRCUMFERENCE * 0.01) < 0.001
-
-
-def test_dashboard_metric_color_follows_remaining_tier_not_metric_type(app) -> None:
-    _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 99, 99)
+def test_dashboard_tone_follows_clam_remaining_thresholds(app) -> None:
+    _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 9, 20)
 
     response = TestClient(app).get("/dashboard")
 
     assert response.status_code == 200
     html = response.text
-    assert 'class="quota-card metric-card metric-session tier-75-plus"' in html
-    assert 'class="quota-card metric-card metric-weekly tier-75-plus"' in html
-    assert "metric-weekly tier-25-50" not in html
+    assert 'class="quota-row tone-critical"' in html
+    assert 'class="quota-row tone-warn"' in html
+    assert 'class="row-fill is-dot"' in html
 
 
-def test_dashboard_uses_desktop_bi_layout_styles() -> None:
+def test_dashboard_uses_clam_light_and_dark_responsive_styles() -> None:
     css = Path("app/static/css/dashboard.css").read_text(encoding="utf-8")
 
     assert ".topbar" in css
-    assert ".quota-grid" in css
-    assert ".reset-row" in css
+    assert ".provider-grid" in css
+    assert ".quota-group-card" in css
+    assert ".quota-row" in css
     assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in css
-    assert ".metric-ring-value" in css
-    assert ".quota-card.tier-75-plus" in css
     assert ".theme-light" in css
-    assert "conic-gradient" not in css
-    assert "aspect-ratio: 1" not in css
-    assert "min-height: 100dvh" in css
-    assert ".agent-nav" not in css
-
-
-def test_dashboard_layout_uses_available_space_instead_of_device_specific_card_heights() -> None:
-    css = Path("app/static/css/dashboard.css").read_text(encoding="utf-8")
-
+    assert ".theme-dark" in css
     assert "height: var(--viewport-height)" in css
-    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in css
-    assert "min-height: 330px" not in css
-    assert "min-height: 410px" not in css
-    assert "max-width: 700px" not in css
+    assert "min-height: 100dvh" in css
+    assert "conic-gradient" not in css
     assert "font-size: clamp" not in css
 
 
-def test_dashboard_latest_ui_keeps_source_detail_sync_state_and_reset_row(app) -> None:
+def test_dashboard_latest_ui_keeps_source_detail_sync_state_and_reset_countdown(app) -> None:
     _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 86, 72)
 
     response = TestClient(app).get("/dashboard")
@@ -260,25 +263,21 @@ def test_dashboard_latest_ui_keeps_source_detail_sync_state_and_reset_row(app) -
     assert response.status_code == 200
     html = response.text
     assert 'class="topbar"' in html
-    assert 'data-source-detail' in html
-    assert 'data-last-sync' in html
+    assert "data-source-detail" in html
+    assert "data-last-sync" in html
     assert 'class="sync-button"' in html
-    assert html.count('class="reset-row"') == 2
-    assert "重置剩余" in html
+    assert html.count("data-reset-copy") == 2
 
 
-def test_dashboard_metric_suffix_uses_margin_for_legacy_safari_without_flex_gap() -> None:
-    css = Path("app/static/css/dashboard.css").read_text(encoding="utf-8")
-
-    assert ".metric-suffix" not in css
-    assert ".progress-track" not in css
-
-
-def test_dashboard_sync_button_forces_live_refresh() -> None:
+def test_dashboard_sync_button_forces_live_refresh_and_stays_es5_safe() -> None:
     js = Path("app/static/js/dashboard.js").read_text(encoding="utf-8")
 
     assert "/api/v1/dashboard/refresh" in js
-    assert 'method: forceRefresh ? "POST" : "GET"' in js
+    assert 'forceRefresh ? "POST" : "GET"' in js
+    assert "XMLHttpRequest" in js
+    assert "async function" not in js
+    assert "=>" not in js
+    assert "?. " not in js
 
 
 def test_dashboard_polls_local_state_and_uses_server_sync_schedule() -> None:
@@ -296,8 +295,8 @@ def test_dashboard_visible_source_label_uses_actual_connector(app) -> None:
 
     assert response.status_code == 200
     assert "本地测试数据" in response.text
-    assert 'data-source-label' in response.text
-    assert 'data-source-dot' in response.text
+    assert "data-source-label" in response.text
+    assert "data-source-dot" in response.text
 
 
 def test_dashboard_js_updates_visible_source_and_state_dot() -> None:
@@ -305,36 +304,10 @@ def test_dashboard_js_updates_visible_source_and_state_dot() -> None:
 
     assert 'document.querySelector("[data-source-label]")' in js
     assert 'document.querySelector("[data-source-dot]")' in js
-    assert 'sourceLabel(payload.summary && payload.summary.source_type)' in js
+    assert "sourceLabel(payload.summary && payload.summary.source_type)" in js
     assert 'document.querySelector("[data-source-detail]")' in js
     assert 'document.querySelector("[data-last-sync]")' in js
     assert "function setSyncing(next)" in js
     assert "function showToast(message, danger)" in js
-
-
-def test_dashboard_js_can_create_metric_cards_after_error_state() -> None:
-    js = Path("app/static/js/dashboard.js").read_text(encoding="utf-8")
-
-    assert "function syncMetricCards(metrics)" in js
-    assert "createMetricCard(metric)" in js
-    assert 'card.setAttribute("data-metric-card", metric.metric_type)' in js
-    assert "metric-radial" in js
-    assert "metric-radial-svg" in js
-    assert "data-metric-ring-value" in js
-    assert "pathLength" not in js
-    assert "ringCircumference" in js
-    assert "ringOffset" in js
-    assert "function getTierClass(remaining)" in js
-    assert "tier-75-plus" in js
-    assert 'ringNode.setAttribute("stroke-dashoffset"' in js
-    assert "progress-track" not in js
-
-
-def test_dashboard_js_unknown_metric_title_fallback_is_not_fixed_session() -> None:
-    js = Path("app/static/js/dashboard.js").read_text(encoding="utf-8")
-
-    assert "function normalizeMetric(metric)" in js
-    assert '"5h 额度"' in js
-    assert '"周额度"' in js
-    assert "Usage window" not in js
-    assert 'metric.metric_type === "weekly" ? "Weekly" : "5h Session"' not in js
+    assert "function renderProviders(payload)" in js
+    assert "data-metric-key" in js

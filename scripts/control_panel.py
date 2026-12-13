@@ -12,7 +12,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlparse
+from typing import Optional
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request
 
 from app.app_paths import resolve_app_data_dir, resolve_project_root
@@ -94,8 +95,14 @@ def _main_visible_accounts() -> list[dict]:
     return [item for item in items if item.get("account_id")]
 
 
-def _main_runtime_status() -> dict:
-    payload = _main_api_request("GET", "/api/v1/runtime-status", timeout=5)
+def _main_runtime_status(viewer: Optional[str] = None, swr: bool = False) -> dict:
+    params = {}
+    if viewer in {"panel", "dashboard"}:
+        params["viewer"] = viewer
+    if swr:
+        params["swr"] = "1"
+    query = "?" + urlencode(params) if params else ""
+    payload = _main_api_request("GET", "/api/v1/runtime-status" + query, timeout=5)
     if payload.get("service") != MAIN_SERVICE_MARKER:
         raise RuntimeError("Token BI main service identity check failed.")
     return payload
@@ -564,6 +571,7 @@ def _refresh_live_accounts() -> dict:
     account = payload.get("account") or {}
     summary = payload.get("summary") or {}
     result = {
+        "provider_id": "codex",
         "account_id": account.get("account_id"),
         "state": payload.get("state"),
         "masked_email": account.get("masked_email"),
@@ -573,6 +581,22 @@ def _refresh_live_accounts() -> dict:
         "message": payload.get("message"),
     }
     ready = payload.get("state") == "ready" and bool(payload.get("metrics"))
+    summaries = payload.get("refresh_results") or {}
+    codex = summaries.get("codex") or {}
+    agy = summaries.get("antigravity") or {}
+    ready = ready and codex.get("ok", True)
+    if agy and agy.get("availability") not in {"disabled", "not_installed"}:
+        results = [{**result, **codex}, {"provider_id": "antigravity", **agy}]
+        messages = []
+        for label, outcome, ok in (("Codex", codex, ready), ("Antigravity", agy, agy.get("ok"))):
+            if outcome.get("availability") == "disabled":
+                continue
+            if ok:
+                detail = "使用最近缓存" if outcome.get("cached") else "已刷新"
+            else:
+                detail = outcome.get("message") or "同步失败"
+            messages.append(detail if label in detail else f"{label} {detail}")
+        return {"ok": ready or bool(agy.get("ok")), "message": "；".join(messages), "results": results}
     message = (
         f"状态已刷新，已获取 usage：{account.get('masked_email') or 'Codex 本机账号'}。"
         f"数据源：{summary.get('source_type') or 'unknown'}"
@@ -652,13 +676,13 @@ def _error_payload(code: str, details: str | None = None) -> dict:
     }
 
 
-def _status_payload(*, include_details: bool = True) -> dict:
+def _status_payload(*, include_details: bool = True, viewer: Optional[str] = None, swr: bool = False) -> dict:
     running, pid = _main_server_running()
     runtime_status = {}
     health_error = None
     if running:
         try:
-            runtime_status = _main_runtime_status()
+            runtime_status = _main_runtime_status(viewer, swr) if viewer or swr else _main_runtime_status()
         except RuntimeError:
             health_error = "主服务进程存在，但状态接口未响应；请点击重试以恢复本地服务。"
             runtime_status = {"account": _preferred_account()}
@@ -677,6 +701,7 @@ def _status_payload(*, include_details: bool = True) -> dict:
         "app_data_dir": str(APP_DATA_DIR),
         "usage": runtime_status.get("usage"),
         "dashboard": runtime_status.get("dashboard"),
+        "provider_prefs": runtime_status.get("provider_prefs"),
         "account": {
             "masked_email": account.get("masked_email"),
             "status": account.get("status"),
@@ -720,11 +745,13 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
         if not self._allow_request():
             return
         parsed = urlparse(self.path)
-        if parsed.path == "/api/status":
-            self._send_json(_status_payload())
-            return
-        if parsed.path == "/api/usage-status":
-            self._send_json(_status_payload(include_details=False))
+        if parsed.path in {"/api/status", "/api/usage-status"}:
+            query = parse_qs(parsed.query)
+            self._send_json(_status_payload(
+                include_details=parsed.path == "/api/status",
+                viewer=query.get("viewer", [None])[0],
+                swr=query.get("swr", [""])[0].lower() in {"1", "true", "yes"},
+            ))
             return
         if parsed.path == "/api/app/health":
             self._send_json(_app_health_payload())
@@ -770,6 +797,9 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
             _invalidate_dashboard_url_cache()
             self._send_json(_refresh_live_accounts())
             return
+        if parsed.path in {"/api/antigravity/settings", "/api/antigravity/redetect", "/api/antigravity/login"}:
+            self._antigravity_action(parsed.path.rsplit("/", 1)[1])
+            return
         if parsed.path == "/api/app/shutdown":
             expected_pid = self.headers.get("X-Token-BI-Control-Pid")
             if expected_pid is not None and expected_pid != str(os.getpid()):
@@ -787,6 +817,23 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "message": message or "Token BI app services stopped."})
             return
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    def _antigravity_action(self, action: str) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 4096:
+                raise ValueError
+            body = json.loads(self.rfile.read(length)) if length else {}
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            self._send_json({"ok": False, "message": "Antigravity 请求格式无效。"})
+            return
+        try:
+            result = _main_api_request("POST", f"/api/v1/providers/antigravity/{action}", payload=body, timeout=65)
+        except RuntimeError:
+            result = {"ok": False, "message": "Antigravity 操作失败，请检查主服务与设置。"}
+        self._send_json(result)
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
         return

@@ -18,7 +18,7 @@ mod onboarding;
 mod quota_icon;
 mod updates;
 
-const PANEL_WIDTH: f64 = 311.0;
+const PANEL_WIDTH: f64 = 356.0;
 const PANEL_HEIGHT: f64 = 600.0;
 #[cfg(any(target_os = "macos", test))]
 const MENUBAR_TEMPLATE: tauri::image::Image<'static> =
@@ -85,7 +85,7 @@ pub fn run() {
                     .skip_taskbar(true)
                     .always_on_top(true)
                     .visible_on_all_workspaces(true)
-                    .background_color(tauri::webview::Color(38, 38, 38, 255))
+                    .background_color(tauri::webview::Color(0, 0, 0, 0))
                     .on_navigation(|url| {
                         matches!(url.scheme(), "tauri" | "about")
                             || url.host_str() == Some("tauri.localhost")
@@ -365,11 +365,14 @@ fn panel_state(
 
 fn action_route(action: &str) -> Result<(&'static str, &'static str), String> {
     match action {
-        "status" => Ok(("GET", "api/usage-status")),
-        "details" => Ok(("GET", "api/status")),
+        "status" => Ok(("GET", "api/usage-status?viewer=panel&swr=1")),
+        "details" => Ok(("GET", "api/status?viewer=panel")),
         "refresh" => Ok(("POST", "api/refresh-status")),
         "login" => Ok(("POST", "api/add-account")),
         "logout" => Ok(("POST", "api/logout")),
+        "antigravity_settings" => Ok(("POST", "api/antigravity/settings")),
+        "antigravity_redetect" => Ok(("POST", "api/antigravity/redetect")),
+        "antigravity_login" => Ok(("POST", "api/antigravity/login")),
         "open_local" => Ok(("POST", "api/open-url?kind=local")),
         "open_lan" => Ok(("POST", "api/open-url?kind=lan")),
         "open_fixed" => Ok(("POST", "api/open-url?kind=fixed")),
@@ -384,6 +387,7 @@ async fn panel_action(
     window: WebviewWindow,
     app: tauri::AppHandle,
     action: String,
+    payload: Option<Value>,
     state: tauri::State<'_, DesktopState>,
 ) -> Result<Value, String> {
     trusted_window(&window)?;
@@ -401,15 +405,14 @@ async fn panel_action(
     #[cfg(target_os = "macos")]
     let revision = matches!(action.as_str(), "status" | "details").then(|| quota_icon::begin(&app));
     let response = async {
-        state
+        let mut req = state
             .client
             .request(method.parse().unwrap(), format!("{CONTROL_URL}{path}"))
-            .timeout(Duration::from_secs(if method == "GET" { 12 } else { 95 }))
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<Value>()
-            .await
+            .timeout(Duration::from_secs(if method == "GET" { 12 } else { 95 }));
+        if let Some(body) = payload {
+            req = req.json(&body);
+        }
+        req.send().await?.error_for_status()?.json::<Value>().await
     }
     .await
     .map_err(|e: reqwest::Error| e.to_string());
@@ -421,7 +424,7 @@ async fn panel_action(
         if matches!(action.as_str(), "logout" | "login")
             && response.as_ref().is_ok_and(|value| value["ok"] == true)
         {
-            quota_icon::clear(&app);
+            quota_icon::clear_codex(&app);
         }
     }
     response
@@ -486,9 +489,27 @@ mod tests {
     fn bridge_only_exposes_explicit_actions() {
         assert!(action_route("http://example.com").is_err());
         assert!(action_route("stop").is_err());
-        assert_eq!(action_route("status").unwrap(), ("GET", "api/usage-status"));
-        assert_eq!(action_route("details").unwrap(), ("GET", "api/status"));
+        assert_eq!(
+            action_route("status").unwrap(),
+            ("GET", "api/usage-status?viewer=panel&swr=1")
+        );
+        assert_eq!(
+            action_route("details").unwrap(),
+            ("GET", "api/status?viewer=panel")
+        );
         assert_eq!(action_route("logout").unwrap(), ("POST", "api/logout"));
+        assert_eq!(
+            action_route("antigravity_settings").unwrap(),
+            ("POST", "api/antigravity/settings")
+        );
+        assert_eq!(
+            action_route("antigravity_redetect").unwrap(),
+            ("POST", "api/antigravity/redetect")
+        );
+        assert_eq!(
+            action_route("antigravity_login").unwrap(),
+            ("POST", "api/antigravity/login")
+        );
         assert_eq!(
             action_route("qr_lan").unwrap(),
             ("GET", "api/pairing?kind=lan")

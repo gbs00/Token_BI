@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+from typing import Optional
+
 from app.config import Settings
+from app.models.usage_snapshot import DashboardPayload, ProviderSnapshot, QuotaGroup
 from app.services.account_service import AccountService
+from app.services.antigravity_connector import AntigravityConnector
+from app.services.antigravity_snapshot_store import AntigravitySnapshotStore
+from app.services.antigravity_sync_coordinator import AntigravitySyncCoordinator
+from app.services.provider_prefs import ProviderPrefsStore
 from app.services.web_session_service import WebSessionService
 from app.services.latest_dashboard_store import LatestDashboardStore
 from app.services.session_service import SessionService
@@ -52,11 +59,47 @@ class ServiceContainer:
             snapshot_store=self.latest_dashboard_store,
         )
         self.web_session_service.on_event = self.usage_sync_coordinator.web_event
+        self.provider_prefs = ProviderPrefsStore(settings.provider_prefs_file, settings.agy_enabled)
+        self.antigravity_connector = AntigravityConnector(settings.agy_cli_bin, settings.agy_cli_timeout_seconds)
+        self.antigravity_snapshot_store = AntigravitySnapshotStore(
+            settings.runtime_cache_dir / "latest_antigravity.json"
+        )
+        self.antigravity_sync_coordinator = AntigravitySyncCoordinator(
+            self.antigravity_connector, self.antigravity_snapshot_store, self.provider_prefs,
+            network_available=self.web_session_service.network_available,
+        )
+
+    def get_aggregated_dashboard(
+        self, account_id: Optional[str] = None, viewer: Optional[str] = None, trigger_swr: bool = False,
+    ) -> DashboardPayload:
+        agy = self.antigravity_sync_coordinator
+        if viewer in {"panel", "dashboard"}:
+            agy.record_viewer_activity(viewer)
+        payload = self.usage_sync_coordinator.get_dashboard(account_id=account_id)
+        enabled = self.account_service.access_state()[0]
+        codex = ProviderSnapshot(
+            provider_id="codex", label="Codex", enabled=enabled,
+            syncing=enabled and self.usage_sync_coordinator.syncing,
+            availability="available" if enabled else "disabled",
+            state=payload.state, message=payload.message, summary=payload.summary,
+            account_label=payload.account.masked_email if payload.account else None,
+            reset_credits=payload.reset_credits,
+            groups=[QuotaGroup(group_id="codex", label="Codex", metrics=[
+                metric.model_copy(update={"group_id": "codex", "key": f"codex:codex:{metric.metric_type}"})
+                for metric in payload.metrics
+            ])] if payload.metrics else [],
+        )
+        return payload.model_copy(update={"providers": {
+            "codex": codex, "antigravity": agy.get_snapshot(trigger_swr=trigger_swr),
+        }})
 
     def startup(self) -> None:
         # 网页组件仅在需要兜底时启动，不阻塞服务健康检查。
         self.usage_sync_coordinator.start()
+        self.antigravity_sync_coordinator.start()
 
     def shutdown(self) -> None:
+        self.antigravity_sync_coordinator.stop()
+        self.antigravity_connector.shutdown()
         self.usage_sync_coordinator.stop()
         self.web_session_service.shutdown()

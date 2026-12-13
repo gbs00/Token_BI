@@ -5,9 +5,42 @@ export function visibleMetrics(metrics = []) {
       typeof m.remaining_pct === 'number' && Number.isFinite(m.remaining_pct);
   }).map(m => ({ ...m, remaining_pct: Math.max(0, Math.min(100, m.remaining_pct)) }));
 }
+
+export function providerMetrics(provider) {
+  if (!provider || !Array.isArray(provider.groups)) return [];
+  const rows = [];
+  for (const group of provider.groups) {
+    if (!group || !Array.isArray(group.metrics)) continue;
+    for (const m of group.metrics) {
+      if (!m || typeof m !== 'object') continue;
+      const validPct = typeof m.remaining_pct === 'number' && Number.isFinite(m.remaining_pct);
+      rows.push({
+        ...m,
+        key: m.key || `${provider.provider_id || 'provider'}:${group.group_id || 'group'}:${m.metric_type || rows.length}`,
+        group_id: m.group_id || group.group_id || '',
+        remaining_pct: validPct ? Math.max(0, Math.min(100, m.remaining_pct)) : null,
+      });
+    }
+  }
+  return rows;
+}
+
+export function shortCodexLabel(metric) {
+  const minutes = metric?.window_minutes ?? (metric?.window_seconds == null ? null : Math.floor(metric.window_seconds / 60));
+  if (metric?.metric_type === 'session' || minutes === 300) return '5h';
+  if (metric?.metric_type === 'weekly' || minutes === 10080) return '7d';
+  return metric?.label || '';
+}
+
 export function tier(value) {
   return value > 75 ? 'high' : value > 50 ? 'medium' : value > 25 ? 'low' : 'critical';
 }
+
+export function tone(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'unknown';
+  return value <= 10 ? 'critical' : value <= 25 ? 'warn' : 'normal';
+}
+
 export function resetRemaining(resetAt, now = Date.now()) {
   const target = Date.parse(resetAt);
   if (!Number.isFinite(target)) return null;
@@ -16,12 +49,14 @@ export function resetRemaining(resetAt, now = Date.now()) {
   const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60), remainder = minutes % 60;
   return [days && `${days}d`, hours && `${hours}h`, !days && remainder && `${remainder}m`].filter(Boolean).slice(0, 2).join(' ');
 }
+
 export function lastSuccess(summary = {}, now = Date.now()) {
   const target = Date.parse(summary.last_success_at || summary.updated_at);
   if (!Number.isFinite(target)) return '等待首次同步';
   const minutes = Math.max(0, Math.floor((now - target) / 60000));
   return minutes < 1 ? '刚刚更新' : minutes < 60 ? `${minutes} 分钟前更新` : `${new Date(target).toLocaleString('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} 更新`;
 }
+
 export function storedResets(credits, now = Date.now()) {
   if (!Number.isSafeInteger(credits?.available_count) || credits.available_count < 0) return null;
   const dates = (Array.isArray(credits.expires_at) ? credits.expires_at : [])
@@ -38,7 +73,33 @@ export function storedResets(credits, now = Date.now()) {
     }),
   };
 }
-export const sources = { oauth: 'OAuth', cli_rpc: 'CLI RPC', web_session: 'Web Session', dom_fallback: 'Web 页面兼容', local_snapshot: '本地测试数据' };
+
+export const sources = {
+  oauth: 'OAuth',
+  cli_rpc: 'CLI RPC',
+  cli: 'CLI',
+  web_session: 'Web Session',
+  dom_fallback: 'Web 页面兼容',
+  local_snapshot: '本地测试数据',
+};
+
+export function availabilityLabel(availability, cliVersion) {
+  const ver = cliVersion ? `v${cliVersion}` : '';
+  const map = {
+    available: ver ? `${ver} · 已连接` : '已连接',
+    detecting: '检测中…',
+    probe_failed: '检测超时，请重试',
+    logging_in: '等待浏览器完成登录…',
+    not_installed: '未检测到 agy CLI',
+    unsupported_version: ver ? `${ver}（需 ≥ 1.5.22）` : '版本过低（需 ≥ 1.5.22）',
+    not_logged_in: '未登录 Google 账号',
+    reauth_required: '登录已失效',
+    api_key: 'API Key 模式（无订阅额度）',
+    disabled: '已关闭',
+  };
+  return map[availability] || availability || '未知状态';
+}
+
 export function updateModel(update = {}) {
   const phase = update.phase || 'idle', version = update.version || '';
   const entries = {
@@ -61,17 +122,35 @@ export function updateModel(update = {}) {
     percent: update.total > 0 ? Math.min(100, Math.floor((update.received || 0) / update.total * 100)) : null,
   };
 }
+
 export function viewModel(status) {
   const payload = status?.dashboard;
   const allowed = status?.access_enabled !== false;
   const account = allowed ? (payload ? payload.account : status?.account) : null;
+  const metrics = allowed ? visibleMetrics(payload?.metrics) : [];
+  const rawAgy = payload?.providers?.antigravity || null;
+  const agyPrefs = status?.provider_prefs?.antigravity || (rawAgy
+    ? { enabled: rawAgy.enabled !== false, refresh_mode: rawAgy.refresh_mode || '10m' }
+    : { enabled: false, refresh_mode: '10m' });
+  const showAntigravity = Boolean(
+    rawAgy && rawAgy.enabled !== false && !['disabled', 'not_installed'].includes(rawAgy.availability),
+  );
+  const antigravityMetrics = showAntigravity ? providerMetrics(rawAgy) : [];
   return {
     account,
-    metrics: allowed ? visibleMetrics(payload?.metrics) : [],
+    metrics,
     resetCredits: allowed && account ? payload?.reset_credits : null,
     summary: payload?.summary || {},
     state: payload?.state || 'empty',
     message: payload?.message || '',
     authenticated: Boolean(allowed && account?.status === 'active'),
+    antigravity: rawAgy,
+    antigravityPrefs: agyPrefs,
+    showAntigravity,
+    antigravityMetrics,
+    antigravitySyncing: Boolean(
+      rawAgy && rawAgy.enabled !== false
+      && (rawAgy.syncing || (rawAgy.availability === 'logging_in' && rawAgy.state !== 'error')),
+    ),
   };
 }

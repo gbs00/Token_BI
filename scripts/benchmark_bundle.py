@@ -39,6 +39,7 @@ def benchmark(bundle: Path, runs: int) -> dict:
             while main_port == port:
                 main_port = free_port()
             env = {**os.environ, "TOKEN_BI_APP_DATA_DIR": directory,
+                   "TOKEN_BI_AGY_ENABLED": "false",
                    "TOKEN_BI_MAIN_BACKEND_BIN": str(backend),
                    "TOKEN_BI_HOST": "127.0.0.1", "TOKEN_BI_PORT_MAX": str(main_port)}
             def request(path, method="GET", headers=None):

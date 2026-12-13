@@ -14,19 +14,69 @@ struct Reading {
     percent: Option<u8>,
     label: &'static str,
     stale: bool,
+    agy_gemini: Option<u8>,
+    agy_label: &'static str,
+    agy_stale: bool,
 }
 
 impl Reading {
+    fn antigravity_gemini(dashboard: &Value) -> (Option<u8>, &'static str, bool) {
+        let agy = &dashboard["providers"]["antigravity"];
+        if agy["enabled"] == false || agy["availability"] != "available" {
+            return (None, "", false);
+        }
+        let Some(groups) = agy["groups"].as_array() else {
+            return (None, "", false);
+        };
+        let Some(gemini) = groups.iter().find(|group| group["group_id"] == "gemini") else {
+            return (None, "", false);
+        };
+        let Some(metrics) = gemini["metrics"].as_array() else {
+            return (None, "", false);
+        };
+        let selected = metrics
+            .iter()
+            .filter_map(|metric| {
+                let percent = metric["remaining_pct"].as_f64().filter(|p| p.is_finite())?;
+                let rank = match metric["metric_type"].as_str() {
+                    Some("session") => 0,
+                    Some("weekly") => 1,
+                    _ => return None,
+                };
+                Some((rank, percent.clamp(0.0, 100.0).round() as u8))
+            })
+            .min_by_key(|(rank, _)| *rank);
+        match selected {
+            Some((rank, pct)) => (
+                Some(pct),
+                if rank == 0 { "5h" } else { "7d" },
+                agy["state"] != "ready",
+            ),
+            None => (None, "", false),
+        }
+    }
+
     fn from_status(status: &Value) -> Self {
         let dashboard = &status["dashboard"];
-        if status["healthy"] != true
-            || status["access_enabled"] == false
-            || dashboard["account"]["status"] != "active"
-        {
+        if status["healthy"] != true {
             return Self::default();
         }
+        let (agy_gemini, agy_label, agy_stale) = Self::antigravity_gemini(dashboard);
+        if status["access_enabled"] == false || dashboard["account"]["status"] != "active" {
+            return Self {
+                agy_gemini,
+                agy_label,
+                agy_stale,
+                ..Self::default()
+            };
+        }
         let Some(metrics) = dashboard["metrics"].as_array() else {
-            return Self::default();
+            return Self {
+                agy_gemini,
+                agy_label,
+                agy_stale,
+                ..Self::default()
+            };
         };
         let selected = metrics
             .iter()
@@ -48,14 +98,45 @@ impl Reading {
                 percent: Some(percent),
                 label: if rank == 0 { "5h 额度" } else { "周额度" },
                 stale: dashboard["state"] != "ready",
+                agy_gemini,
+                agy_label,
+                agy_stale,
             },
-            None => Self::default(),
+            None => Self {
+                agy_gemini,
+                agy_label,
+                agy_stale,
+                ..Self::default()
+            },
         }
     }
 
     fn tooltip(&self) -> String {
-        match self.percent {
-            Some(percent) => format!(
+        let agy_part = self.agy_gemini.map(|pct| {
+            format!(
+                "Antigravity Gemini {} {}%{}",
+                self.agy_label,
+                pct,
+                if self.agy_stale {
+                    "（上次记录）"
+                } else {
+                    ""
+                }
+            )
+        });
+        match (self.percent, agy_part) {
+            (Some(percent), Some(agy)) => format!(
+                "Token BI · {}剩余 {}%{} | {}",
+                self.label,
+                percent,
+                if self.stale {
+                    "（上次同步值，等待更新）"
+                } else {
+                    ""
+                },
+                agy
+            ),
+            (Some(percent), None) => format!(
                 "Token BI · {}剩余 {}%{}",
                 self.label,
                 percent,
@@ -65,7 +146,8 @@ impl Reading {
                     ""
                 }
             ),
-            None => "Token BI · 暂无有效额度".into(),
+            (None, Some(agy)) => format!("Token BI · {agy}"),
+            (None, None) => "Token BI · 暂无有效额度".into(),
         }
     }
 }
@@ -147,8 +229,24 @@ mod runtime {
         complete(app, begin(app), None);
     }
 
+    pub(crate) fn clear_codex(app: &tauri::AppHandle) {
+        let revision = begin(app);
+        let current = app.state::<QuotaIcon>().0.lock().unwrap().displayed.clone();
+        let next = Reading {
+            agy_gemini: current.as_ref().and_then(|r| r.agy_gemini),
+            agy_label: current.as_ref().map(|r| r.agy_label).unwrap_or(""),
+            agy_stale: current.as_ref().is_some_and(|r| r.agy_stale),
+            ..Reading::default()
+        };
+        apply_reading(app, revision, next);
+    }
+
     pub(crate) fn complete(app: &tauri::AppHandle, revision: u64, status: Option<&Value>) {
         let reading = status.map(Reading::from_status).unwrap_or_default();
+        apply_reading(app, revision, reading);
+    }
+
+    fn apply_reading(app: &tauri::AppHandle, revision: u64, reading: Reading) {
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             let quota = handle.state::<QuotaIcon>();
@@ -216,7 +314,7 @@ mod runtime {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use runtime::{begin, clear, complete, start, QuotaIcon};
+pub(super) use runtime::{begin, clear, clear_codex, complete, start, QuotaIcon};
 
 #[cfg(test)]
 mod tests {
@@ -305,6 +403,9 @@ mod tests {
             percent: Some(50),
             label: "5h 额度",
             stale: false,
+            agy_gemini: None,
+            agy_label: "",
+            agy_stale: false,
         };
         assert!(!state.accepts(old, &reading));
         assert!(state.accepts(current, &reading));
@@ -313,6 +414,65 @@ mod tests {
         let logout = state.begin();
         assert!(!state.accepts(current, &reading));
         assert!(state.accepts(logout, &Reading::default()));
+    }
+
+    #[test]
+    fn antigravity_appears_in_tooltip_without_altering_codex_ring_semantics() {
+        let with_agy = json!({
+            "healthy": true,
+            "access_enabled": true,
+            "dashboard": {
+                "account": {"status": "active"},
+                "state": "ready",
+                "metrics": [{"metric_type": "session", "remaining_pct": 88}],
+                "providers": {
+                    "antigravity": {
+                        "enabled": true,
+                        "availability": "available",
+                        "groups": [{
+                            "group_id": "gemini",
+                            "metrics": [
+                                {"metric_type": "weekly", "remaining_pct": 99},
+                                {"metric_type": "session", "remaining_pct": 97}
+                            ]
+                        }]
+                    }
+                }
+            }
+        });
+        let reading = Reading::from_status(&with_agy);
+        assert_eq!(reading.percent, Some(88));
+        assert_eq!(reading.agy_gemini, Some(97));
+        assert!(reading.tooltip().contains("5h 额度剩余 88%"));
+        assert!(reading.tooltip().contains("Antigravity Gemini 5h 97%"));
+
+        let logged_out = json!({
+            "healthy": true,
+            "access_enabled": false,
+            "dashboard": {
+                "account": null,
+                "state": "empty",
+                "metrics": [],
+                "providers": {
+                    "antigravity": {
+                        "enabled": true,
+                        "availability": "available",
+                        "state": "stale",
+                        "groups": [{
+                            "group_id": "gemini",
+                            "metrics": [{"metric_type": "weekly", "remaining_pct": 99}]
+                        }]
+                    }
+                }
+            }
+        });
+        let agy_only = Reading::from_status(&logged_out);
+        assert_eq!(agy_only.percent, None);
+        assert_eq!(agy_only.agy_gemini, Some(99));
+        assert!(agy_only
+            .tooltip()
+            .contains("Antigravity Gemini 7d 99%（上次记录）"));
+        assert!(!agy_only.tooltip().contains("暂无有效额度"));
     }
 
     #[test]

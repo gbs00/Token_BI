@@ -59,10 +59,11 @@ def panel(request):
 
 def test_single_quota_uses_threshold_color_without_fabricating_session(panel):
     panel.goto("http://tokenbi.test/index.html")
-    assert panel.locator(".metric").count() == 1
-    assert "tier-high" in panel.locator(".metric").get_attribute("class")
-    assert panel.locator(".bar-fill").get_attribute("style") == "width: 99%;"
-    assert panel.locator(".metric-value").text_content() == "99%剩余"
+    assert panel.locator("#metrics .metric").count() == 1
+    assert "tier-high" in panel.locator("#metrics .metric").get_attribute("class")
+    assert "tone-normal" in panel.locator("#metrics .metric").get_attribute("class")
+    assert panel.locator("#metrics .bar-fill").get_attribute("style") == "width: 99%;"
+    assert panel.locator("#metrics .metric-value").text_content() == "99%"
 
 
 def test_failed_refresh_keeps_quota_and_never_claims_success(panel):
@@ -116,21 +117,20 @@ def test_quota_typography_separates_number_unit_and_suffix_without_overflow(pane
     assert panel.locator(".metric-unit").inner_text() == "%"
     assert panel.locator(".bar-fill").get_attribute("style") == f"width: {remaining}%;"
     sizes = panel.evaluate("""() => {
-      const value = document.querySelector('.metric-value');
-      const elements = [...value.children];
-      const boxes = elements.map(el => el.getBoundingClientRect());
-      const heading = document.querySelector('.metric-heading').getBoundingClientRect();
+      const row = document.querySelector('.metric');
+      const value = row.querySelector('.metric-value');
+      const label = row.querySelector('.metric-label');
+      const bar = row.querySelector('.bar');
+      const r = row.getBoundingClientRect(), v = value.getBoundingClientRect(),
+            l = label.getBoundingClientRect(), b = bar.getBoundingClientRect();
       return {
-        fonts: elements.map(el => parseFloat(getComputedStyle(el).fontSize)),
-        alignment: getComputedStyle(value).alignItems,
-        fits: boxes.every((box, index) => box.top >= heading.top && box.bottom <= heading.bottom + 1 &&
-          box.right <= heading.right && (index === 0 || boxes[index - 1].right <= box.left)),
-        labelSeparate: document.querySelector('.metric h2').getBoundingClientRect().right <= value.getBoundingClientRect().left
+        fits: v.top >= r.top - 1 && v.bottom <= r.bottom + 1 && v.right <= r.right + 1,
+        separated: l.right <= b.left + 1 && b.right <= v.left + 1,
+        dot: row.querySelector('.bar-fill').classList.contains('is-dot')
       };
     }""")
-    assert sizes["fonts"][0] > sizes["fonts"][1] == sizes["fonts"][2]
-    assert sizes["alignment"] == "baseline"
-    assert sizes["fits"] and sizes["labelSeparate"]
+    assert sizes["fits"] and sizes["separated"]
+    assert sizes["dot"] == (0 < remaining <= 10)
     if os.getenv("TOKEN_BI_VISUAL_QA") == "1" and remaining == 100:
         panel.screenshot(path=str(ROOT.parent / "docs/design-previews/menubar-qa" / f"quota-100-dpr{panel.evaluate('devicePixelRatio')}.png"))
 
@@ -222,15 +222,15 @@ def test_compact_layout_keeps_footer_and_buttons_inside_viewport(panel,width,hei
 
 
 @pytest.mark.parametrize("panel", [1, 2], indirect=True)
-@pytest.mark.parametrize("width,height", [(311, 600), (311, 404), (308, 388)])
+@pytest.mark.parametrize("width,height", [(356, 600), (311, 600), (311, 404), (308, 388)])
 def test_logical_layout_is_stable_at_both_backing_scales(panel, width, height):
     panel.set_viewport_size({"width": width, "height": height})
     panel.goto("http://tokenbi.test/index.html")
     panel.locator(".metric-value").wait_for()
     result = panel.evaluate("""() => {
       const box = element => element.getBoundingClientRect();
-      const title = document.querySelector('.brand h1');
-      const label = document.querySelector('.metric h2');
+      const title = document.querySelector('.provider-name');
+      const label = document.querySelector('.metric-label');
       const value = document.querySelector('.metric-value');
       return {
         panelWidth: box(document.querySelector('.panel')).width,
@@ -300,7 +300,7 @@ def test_visual_evidence_matches_selected_two_window_layout(panel):
     panel.goto("http://tokenbi.test/comparison.html")
     frame = panel.frame_locator("iframe")
     frame.locator(".metric").nth(1).wait_for(state="visible")
-    assert frame.locator(".metric-value").all_text_contents() == ["82%剩余", "44%剩余"]
+    assert frame.locator(".metric-value").all_text_contents() == ["82%", "44%"]
     assert frame.locator(".metric").nth(0).bounding_box()["height"] == frame.locator(".metric").nth(1).bounding_box()["height"]
     if os.getenv("TOKEN_BI_VISUAL_QA") != "1":
         return
@@ -313,3 +313,142 @@ def test_visual_evidence_matches_selected_two_window_layout(panel):
     panel.screenshot(path=str(outputs / "normal.png"))
     panel.set_viewport_size({"width":308,"height":480})
     panel.screenshot(path=str(outputs / "compact.png"))
+
+
+def test_dual_provider_antigravity_renders_four_rows_and_survives_codex_logout(panel):
+    panel.set_viewport_size({"width": 356, "height": 600})
+    panel.add_init_script("""
+      const agy = {
+        provider_id: 'antigravity', label: 'Antigravity', enabled: true, availability: 'available',
+        state: 'ready', syncing: false, account_label: 'demo****@example.com', cli_version: '1.5.30',
+        refresh_mode: '10m', summary: { source_type: 'cli', last_success_at: new Date().toISOString() },
+        groups: [
+          { group_id: 'gemini', label: 'Gemini', metrics: [
+            { key: 'antigravity:gemini:session', metric_type: 'session', label: 'Gemini · 5h', remaining_pct: 97, reset_at: new Date(Date.now()+7200000).toISOString() },
+            { key: 'antigravity:gemini:weekly', metric_type: 'weekly', label: 'Gemini · 7d', remaining_pct: 2, reset_at: new Date(Date.now()+32880000).toISOString() }
+          ]},
+          { group_id: 'claude_gpt', label: 'Claude/GPT', metrics: [
+            { key: 'antigravity:claude_gpt:session', metric_type: 'session', label: 'Claude/GPT · 5h', remaining_pct: 100, reset_at: null },
+            { key: 'antigravity:claude_gpt:weekly', metric_type: 'weekly', label: 'Claude/GPT · 7d', remaining_pct: 100, reset_at: null }
+          ]}
+        ]
+      };
+      window.payload.provider_prefs = { antigravity: { enabled: true, refresh_mode: '10m' } };
+      window.payload.dashboard.providers = { antigravity: agy };
+      const origInvoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, args = {}) => {
+        if (command === 'panel_action' && args.action === 'logout') {
+          window.payload = {
+            healthy: true, access_enabled: false, account: null,
+            provider_prefs: window.payload.provider_prefs,
+            dashboard: { account: null, state: 'empty', metrics: [], providers: { antigravity: agy } }
+          };
+          return { ok: true };
+        }
+        return origInvoke(command, args);
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.locator("#agy-metrics .metric").nth(3).wait_for(state="visible")
+    assert panel.locator("#agy-metrics .metric").count() == 4
+    assert panel.locator("#agy-metrics .metric.tone-critical .bar-fill.is-dot").count() == 1
+    assert panel.locator('#antigravity-section img[src="./assets/provider-antigravity.png"]').evaluate("img => img.complete && img.naturalWidth > 0")
+    assert panel.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    panel.locator('[data-action="logout"]').click()
+    panel.locator("#confirm-button").click()
+    panel.locator("#login").wait_for(state="visible")
+    assert panel.locator("#metrics .metric").count() == 0
+    assert panel.locator("#antigravity-section").is_visible()
+    assert panel.locator("#agy-metrics .metric").count() == 4
+
+
+def test_antigravity_settings_controls_send_expected_actions_and_hide_when_uninstalled(panel):
+    panel.set_viewport_size({"width": 356, "height": 600})
+    panel.add_init_script("""
+      window.actionPayloads = [];
+      window.payload.provider_prefs = { antigravity: { enabled: true, refresh_mode: '10m' } };
+      window.payload.dashboard.providers = {
+        antigravity: {
+          provider_id: 'antigravity', label: 'Antigravity', enabled: true,
+          availability: 'not_installed', state: 'empty', groups: []
+        }
+      };
+      const origInvoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, args = {}) => {
+        if (command === 'panel_action' && args.action.startsWith('antigravity_')) {
+          window.actionPayloads.push(args);
+          return { ok: true };
+        }
+        return origInvoke(command, args);
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    assert panel.locator("#antigravity-section").is_hidden()
+    panel.locator("#settings-button").click()
+    assert panel.locator("#agy-install-hint").is_visible()
+    panel.locator("#agy-refresh-mode").select_option("5m")
+    panel.wait_for_function("window.actionPayloads.some(a => a.action === 'antigravity_settings' && a.payload?.refresh_mode === '5m')")
+    panel.locator("#settings-agy-redetect").click()
+    panel.wait_for_function("window.actionPayloads.some(a => a.action === 'antigravity_redetect')")
+
+
+def test_panel_supports_light_and_dark_themes(panel):
+    panel.set_viewport_size({"width": 356, "height": 600})
+    panel.goto("http://tokenbi.test/index.html?theme=light")
+    light_bg = panel.evaluate("getComputedStyle(document.querySelector('.panel')).backgroundColor")
+    panel.goto("http://tokenbi.test/index.html?theme=dark")
+    dark_bg = panel.evaluate("getComputedStyle(document.querySelector('.panel')).backgroundColor")
+    assert light_bg == "rgb(248, 248, 250)"
+    assert dark_bg == "rgb(30, 31, 35)"
+
+
+def test_backend_outage_preserves_antigravity_even_when_codex_is_logged_out(panel):
+    panel.clock.install()
+    panel.set_viewport_size({"width": 356, "height": 600})
+    panel.add_init_script("""
+      const agy = {
+        provider_id: 'antigravity', label: 'Antigravity', enabled: true, availability: 'available',
+        state: 'ready', syncing: false, account_label: 'demo****@example.com', cli_version: '1.5.30',
+        refresh_mode: '10m', summary: { source_type: 'cli', last_success_at: new Date().toISOString() },
+        groups: [
+          { group_id: 'gemini', label: 'Gemini', metrics: [
+            { key: 'antigravity:gemini:session', metric_type: 'session', label: 'Gemini · 5h', remaining_pct: 91, reset_at: null }
+          ]}
+        ]
+      };
+      window.payload = {
+        healthy: true, access_enabled: false, account: null,
+        provider_prefs: { antigravity: { enabled: true, refresh_mode: '10m' } },
+        dashboard: { account: null, state: 'empty', metrics: [], providers: { antigravity: agy } }
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.locator("#agy-metrics .metric").wait_for(state="visible")
+    panel.evaluate("""() => {
+      window.payload = {
+        healthy: false, running: true, access_enabled: false, account: null,
+        provider_prefs: { antigravity: { enabled: true, refresh_mode: '10m' } },
+        dashboard: null, health_error: '后端暂未响应'
+      };
+    }""")
+    panel.clock.run_for(16000)
+    assert "后端暂未响应" in panel.locator("#notice").inner_text()
+    assert panel.locator("#antigravity-section").is_visible()
+    assert panel.locator("#agy-metrics .metric").count() == 1
+
+
+def test_disabled_antigravity_disables_redetect_button(panel):
+    panel.set_viewport_size({"width": 356, "height": 600})
+    panel.add_init_script("""
+      window.payload.provider_prefs = { antigravity: { enabled: false, refresh_mode: '10m' } };
+      window.payload.dashboard.providers = {
+        antigravity: {
+          provider_id: 'antigravity', label: 'Antigravity', enabled: false,
+          availability: 'disabled', state: 'empty', groups: []
+        }
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.locator("#settings-button").click()
+    assert panel.locator("#settings-agy-redetect").is_disabled()

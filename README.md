@@ -1,12 +1,12 @@
 # Token BI 解决方案
 
-## 当前发布版本：1.2.8
+## 当前发布版本：1.2.9
 
-1.2.8 优化账号配置读取与面板渲染，统一原子文件写入，并改善存储重置明细暂时缺失时的展示。[更新说明](docs/RELEASE_NOTES_v1.2.8.md)、[本轮审计与局部性能](docs/REVIEW_FIXES_2026-10-05.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
+1.2.9 接入本机 Antigravity CLI（`agy`）官方多窗口额度（Gemini 与 Claude/GPT 的 5h/7d），并将菜单栏面板与局域网副屏 Web 看板升级为统一的紧凑多源布局。[更新说明](docs/RELEASE_NOTES_v1.2.9.md)、[发布验证](docs/releases/v1.2.9-verification.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
 
-已于 2026-10-05 正式发布 [v1.2.8](https://github.com/gbs00/Token_BI/releases/tag/v1.2.8)，提供 DMG、签名更新归档及版本清单。本机已通过应用内更新完成 1.2.7 → 1.2.8 下载、签名校验、安装重启及账号保留验收；[发布与升级回执](docs/releases/v1.2.8-release.md)。
+即将正式发布 v1.2.9，提供 DMG、原密钥签名更新归档及版本清单；保留既有 Codex OAuth > CLI RPC > WKWebView 链路与无历史存储原则。
 
-Token BI 是面向 Codex 单账号用户的菜单栏额度工具与闲置设备副屏看板。安装后点击 Mac 菜单栏图标查看账号、剩余额度与重置时间；局域网服务自动启动，扫码即可连接副屏。隐藏面板不停止同步，退出 App 才停止本实例启动的服务。
+Token BI 是面向 Codex / Antigravity 用户的菜单栏额度工具与闲置设备副屏看板。安装后点击 Mac 菜单栏图标查看账号、剩余额度与重置时间；局域网服务自动启动，扫码即可连接副屏。隐藏面板不停止同步，退出 App 才停止本实例启动的服务。
 
 - 获取逻辑：OAuth > CLI RPC > WKWebView，同账号校验后才采纳；副屏读取本地缓存，不因多开页面放大官方请求。网页登录不再依赖 Chrome 或生产 Playwright。
 - “退出账号”只断开 Token BI 接入并停止采集，不退出 Codex、CLI 或网页，不删除它们的凭据或 Cookie；主动登录后才能恢复。

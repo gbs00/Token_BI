@@ -125,7 +125,7 @@ mod tests {
     fn panel_frame_is_in_logical_points_below_the_tray() {
         let area = rect(0.0, 48.0, 1440.0, 824.0);
         let tray = rect(1200.0, 872.0, 24.0, 28.0);
-        let expected = rect(1056.5, 266.0, 311.0, 600.0);
+        let expected = rect(1034.0, 266.0, PANEL_WIDTH, PANEL_HEIGHT);
         assert_eq!(
             window_frame(Some(tray), area, NSSize::new(PANEL_WIDTH, PANEL_HEIGHT)),
             expected
@@ -140,7 +140,7 @@ mod tests {
             area,
             NSSize::new(PANEL_WIDTH, PANEL_HEIGHT),
         );
-        assert_eq!(frame, rect(-373.0, 326.0, 311.0, 600.0));
+        assert_eq!(frame, rect(-418.0, 326.0, PANEL_WIDTH, PANEL_HEIGHT));
     }
 
     #[test]
@@ -151,7 +151,7 @@ mod tests {
                 rect(0.0, 24.0, 800.0, 416.0),
                 NSSize::new(PANEL_WIDTH, PANEL_HEIGHT)
             ),
-            rect(483.0, 30.0, 311.0, 404.0)
+            rect(438.0, 30.0, PANEL_WIDTH, 404.0)
         );
     }
 

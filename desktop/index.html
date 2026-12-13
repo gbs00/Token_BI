@@ -3,41 +3,103 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light dark">
   <title>Token BI</title>
+  <script>
+    (function () {
+      var requested = new URLSearchParams(window.location.search).get('theme');
+      if (requested === 'light' || requested === 'dark') {
+        document.documentElement.classList.add('theme-' + requested);
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="./panel.css">
   <script type="module" src="./panel.mjs"></script>
 </head>
 <body>
   <main class="panel">
-    <header class="brand" id="brand"><img src="./assets/icon.png" width="52" height="52" alt=""><h1>Token BI</h1></header>
     <header class="subhead" id="subhead" hidden>
       <button class="icon-button" data-action="back" title="返回额度" aria-label="返回额度"><img src="./assets/chevron-left.svg" alt=""></button>
       <h1 id="view-title">连接副屏</h1>
     </header>
     <div class="scroll-body">
       <section id="home" aria-label="账号额度">
-        <div class="account" id="account" hidden>
-          <div class="account-row"><strong id="email"></strong><button class="text-button" data-action="logout">退出账号</button></div>
-          <p class="secondary" id="source"></p>
+        <div class="notice" id="notice" role="status" hidden>
+          <img src="./assets/triangle-alert.svg" alt="">
+          <p id="notice-text"></p>
+          <button class="text-button" data-action="retry">重试</button>
         </div>
-        <div class="notice" id="notice" role="status" hidden><img src="./assets/triangle-alert.svg" alt=""><p id="notice-text"></p><button class="text-button" data-action="retry">重试</button></div>
-        <div id="metrics" class="metrics"></div>
-        <section class="reset-credits" id="reset-credits" aria-label="存储重置" hidden>
-          <div class="reset-heading"><h2>存储重置</h2><span id="reset-credits-stale" hidden>上次记录</span></div>
-          <div class="reset-expirations" id="reset-expirations"><img src="./assets/clock-3.svg" alt="" aria-hidden="true"><div id="reset-credits-times" role="list" aria-label="各次重置到期剩余时间"></div></div>
-          <p id="reset-credits-empty" hidden>暂无可用重置</p>
+
+        <!-- Codex Provider Section -->
+        <section class="provider-section" id="codex-section" aria-label="Codex 额度">
+          <div class="provider-head">
+            <div class="provider-title-wrap">
+              <span class="provider-icon" aria-hidden="true">
+                <svg viewBox="29 29 122 122" width="17" height="17" fill="currentColor">
+                  <path d="M75.91 73.628V62.232c0-.96.36-1.68 1.199-2.16l22.912-13.194c3.119-1.8 6.838-2.639 10.676-2.639 14.394 0 23.511 11.157 23.511 23.032 0 .839 0 1.799-.12 2.758l-23.752-13.914c-1.439-.84-2.879-.84-4.318 0L75.91 73.627Zm53.499 44.383v-27.23c0-1.68-.72-2.88-2.159-3.719L97.142 69.55l9.836-5.638c.839-.48 1.559-.48 2.399 0l22.912 13.195c6.598 3.839 11.035 11.995 11.035 19.912 0 9.116-5.397 17.513-13.915 20.992v.001Zm-60.577-23.99-9.836-5.758c-.84-.48-1.2-1.2-1.2-2.16v-26.39c0-12.834 9.837-22.55 23.152-22.55 5.039 0 9.716 1.679 13.676 4.678L70.993 55.516c-1.44.84-2.16 2.039-2.16 3.719v34.787-.002Zm21.173 12.234L75.91 98.339V81.546l14.095-7.917 14.094 7.917v16.793l-14.094 7.916Zm9.056 36.467c-5.038 0-9.716-1.68-13.675-4.678l23.631-13.676c1.439-.839 2.159-2.038 2.159-3.718V85.863l9.956 5.757c.84.48 1.2 1.2 1.2 2.16v26.389c0 12.835-9.957 22.552-23.27 22.552v.001Zm-28.43-26.75L47.72 102.778c-6.599-3.84-11.036-11.996-11.036-19.913 0-9.236 5.518-17.513 14.034-20.992v27.35c0 1.68.72 2.879 2.16 3.718l29.989 17.393-9.837 5.638c-.84.48-1.56.48-2.399 0Zm-1.318 19.673c-13.555 0-23.512-10.196-23.512-22.792 0-.959.12-1.919.24-2.879l23.63 13.675c1.44.84 2.88.84 4.32 0l30.108-17.392v11.395c0 .96-.361 1.68-1.2 2.16l-22.912 13.194c-3.119 1.8-6.837 2.639-10.675 2.639Zm29.748 14.274c14.515 0 26.63-10.316 29.39-23.991 13.434-3.479 22.071-16.074 22.071-28.91 0-8.396-3.598-16.553-10.076-22.43.6-2.52.96-5.039.96-7.557 0-17.153-13.915-29.99-29.989-29.99-3.239 0-6.358.48-9.477 1.56-5.398-5.278-12.835-8.637-20.992-8.637-14.515 0-26.63 10.316-29.39 23.991-13.434 3.48-22.07 16.074-22.07 28.91 0 8.396 3.598 16.553 10.075 22.431-.6 2.519-.96 5.038-.96 7.556 0 17.154 13.915 29.989 29.99 29.989 3.238 0 6.357-.479 9.476-1.559 5.397 5.278 12.835 8.637 20.992 8.637Z"/>
+                </svg>
+              </span>
+              <h2 class="provider-name">Codex</h2>
+              <span class="provider-tag" id="account" hidden><strong id="email"></strong></span>
+            </div>
+            <div class="provider-meta-right">
+              <button class="mini-text-btn" data-action="logout" id="codex-auth-btn">退出账号</button>
+            </div>
+          </div>
+
+          <div class="quota-group-card">
+            <div id="metrics" class="metrics"></div>
+            <section class="reset-credits" id="reset-credits" aria-label="存储重置" hidden>
+              <div class="reset-heading"><h2>存储重置</h2><span id="reset-credits-stale" hidden>上次记录</span></div>
+              <div class="reset-expirations" id="reset-expirations"><img src="./assets/clock-3.svg" alt="" aria-hidden="true"><div id="reset-credits-times" role="list" aria-label="各次重置到期剩余时间"></div></div>
+              <p id="reset-credits-empty" hidden>暂无可用重置</p>
+            </section>
+            <div class="empty" id="empty">
+              <div class="empty-copy-wrap">
+                <h2 id="empty-title">正在连接本地服务</h2>
+                <p id="empty-copy" class="secondary"></p>
+              </div>
+              <button class="primary compact-btn" data-action="login" id="login" hidden>登录账号</button>
+            </div>
+          </div>
+          <p class="provider-footnote" id="source"></p>
         </section>
-        <div class="empty" id="empty">
-          <span class="user-symbol"><img src="./assets/user-round.svg" width="40" height="40" alt=""></span>
-          <h2 id="empty-title">正在连接本地服务</h2><p id="empty-copy" class="secondary"></p>
-          <button class="primary" data-action="login" id="login" hidden>登录账号</button>
-        </div>
+
+        <!-- Antigravity Provider Section (auto-hidden when uninstalled/disabled) -->
+        <section class="provider-section" id="antigravity-section" aria-label="Antigravity 额度" hidden>
+          <div class="provider-head">
+            <div class="provider-title-wrap">
+              <span class="provider-icon" aria-hidden="true">
+                <img src="./assets/provider-antigravity.png" width="17" height="17" alt="">
+              </span>
+              <h2 class="provider-name">Antigravity</h2>
+              <span class="provider-tag" id="agy-tag">CLI</span>
+            </div>
+            <div class="provider-meta-right">
+              <span class="status-pill" id="agy-badge" hidden></span>
+            </div>
+          </div>
+
+          <div class="quota-group-card">
+            <div class="inline-notice" id="agy-notice" hidden>
+              <span id="agy-notice-text"></span>
+            </div>
+            <div id="agy-metrics" class="metrics"></div>
+            <div class="provider-empty" id="agy-empty" hidden>
+              <p id="agy-empty-copy" class="secondary"></p>
+              <button class="primary compact-btn" id="agy-login-btn" data-action="antigravity_login" hidden>登录 Antigravity</button>
+              <button class="secondary-button compact-btn" id="agy-redetect-btn" data-action="antigravity_redetect" hidden>重新检测</button>
+            </div>
+          </div>
+          <p class="provider-footnote" id="agy-source" hidden></p>
+        </section>
+
         <div class="home-actions">
-          <button class="primary" data-action="qr"><img src="./assets/qr-code.svg" alt="">扫码连接副屏</button>
-          <button class="secondary-button" data-action="open_local"><img src="./assets/external-link.svg" alt="">打开看板</button>
+          <button class="secondary-button action-pill" data-action="qr"><img src="./assets/qr-code.svg" alt="">扫码连接副屏</button>
+          <button class="secondary-button action-pill" data-action="open_local"><img src="./assets/external-link.svg" alt="">打开看板</button>
         </div>
       </section>
+
       <section id="qr" class="qr-view" aria-label="连接副屏" hidden>
         <div class="segments" role="group" aria-label="连接入口">
           <button data-kind="lan" aria-pressed="true">局域网</button><button data-kind="fixed" aria-pressed="false">固定入口</button>
@@ -48,8 +110,40 @@
         <button class="secondary-button" data-action="copy"><img src="./assets/copy.svg" alt="">复制链接</button>
         <button class="primary" data-action="open_selected"><img src="./assets/external-link.svg" alt="">打开看板</button>
       </section>
+
       <section id="settings" class="settings-view" aria-label="设置" hidden>
+        <div class="settings-group">
+          <h2 class="settings-group-title">Antigravity CLI</h2>
+          <div class="setting-card">
+            <div class="setting-row-static">
+              <div>
+                <div class="setting-title">启用 Antigravity 额度</div>
+                <div class="setting-sub" id="agy-setting-status">检测中…</div>
+              </div>
+              <label class="toggle-switch" aria-label="启用 Antigravity 额度">
+                <input type="checkbox" id="agy-enabled-toggle">
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+            <div class="setting-row-static" id="agy-refresh-row">
+              <label class="setting-title" for="agy-refresh-mode">活跃刷新频率</label>
+              <select id="agy-refresh-mode" class="setting-select">
+                <option value="manual">仅手动</option>
+                <option value="5m">每 5 分钟</option>
+                <option value="10m">每 10 分钟</option>
+                <option value="15m">每 15 分钟</option>
+              </select>
+            </div>
+            <div class="setting-row-actions">
+              <button class="secondary-button compact-btn" data-action="antigravity_redetect" id="settings-agy-redetect">重新检测</button>
+              <button class="primary compact-btn" data-action="antigravity_login" id="settings-agy-login" hidden>登录 Antigravity</button>
+            </div>
+          </div>
+          <p class="setting-hint" id="agy-install-hint" hidden>未检测到 <code>agy</code>（需 ≥ 1.5.22）。安装 Antigravity CLI 并使用 Google 账号登录后点击「重新检测」即可自动接入。</p>
+        </div>
+
         <button class="setting-row" data-action="diagnostics"><span>诊断信息</span><img src="./assets/file-text.svg" alt=""></button>
+
         <div class="software-update">
           <div class="update-heading"><h2>Token BI 软件更新</h2><span id="current-version"></span></div>
           <div class="update-status" role="status" aria-live="polite"><span class="update-symbol" id="update-symbol"><img id="update-icon" src="./assets/refresh-cw.svg" alt=""></span><div><h3 id="update-title">检查应用更新</h3><p id="update-description"></p></div></div>
@@ -60,8 +154,14 @@
           <button class="text-button update-later" id="update-later" hidden>稍后再说</button>
         </div>
       </section>
+
       <section id="diagnostics" class="diagnostics-view" aria-label="诊断信息" hidden>
-        <dl><dt>本地服务</dt><dd id="diag-health"></dd><dt>最近成功同步</dt><dd id="diag-success"></dd><dt>最近同步结果</dt><dd id="diag-state"></dd></dl>
+        <dl>
+          <dt>本地服务</dt><dd id="diag-health"></dd>
+          <dt>Codex 最近同步</dt><dd id="diag-success"></dd>
+          <dt>Codex 同步结果</dt><dd id="diag-state"></dd>
+          <dt>Antigravity CLI</dt><dd id="diag-agy"></dd>
+        </dl>
         <h2>最近日志</h2><pre id="log"></pre>
       </section>
     </div>

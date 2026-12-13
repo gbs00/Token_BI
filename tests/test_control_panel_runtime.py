@@ -645,3 +645,77 @@ def test_quit_waits_for_inflight_start_before_stopping(monkeypatch):
     first.join(2)
     second.join(2)
     assert calls == ["pid_written", "stop"]
+
+
+def _control_request(method, path, payload=None, origin=None):
+    """Feed a real HTTP request to the handler without opening a listening socket."""
+    import json
+    from unittest.mock import Mock
+
+    data = json.dumps(payload).encode() if payload is not None else b""
+    headers = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1", f"Content-Length: {len(data)}"]
+    if origin:
+        headers.append("Origin: " + origin)
+    transport = Mock()
+    transport.makefile.return_value = io.BytesIO(("\r\n".join(headers) + "\r\n\r\n").encode() + data)
+    output = io.BytesIO()
+    transport.sendall.side_effect = output.write
+    control_panel.ControlPanelHandler(transport, ("127.0.0.1", 4242), Mock())
+    head, _, body = output.getvalue().partition(b"\r\n\r\n")
+    code = int(head.split()[1])
+    return code, json.loads(body) if code == 200 else None
+
+
+@pytest.mark.parametrize("endpoint", ["usage-status", "status"])
+def test_status_http_forwards_only_viewer_and_swr(monkeypatch, endpoint):
+    paths = []
+    prefs = {"antigravity": {"enabled": True, "refresh_mode": "10m"}}
+
+    def request(method, path, **kwargs):
+        paths.append(path)
+        return {"service": control_panel.MAIN_SERVICE_MARKER, "account": None, "provider_prefs": prefs}
+
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_api_request", request)
+    monkeypatch.setattr(control_panel, "_dashboard_urls", lambda: {})
+    monkeypatch.setattr(control_panel, "_tail_log", lambda: "")
+    for query in ("", "?viewer=icon", "?viewer=panel&swr=1&token=private", "?viewer=dashboard"):
+        code, response = _control_request("GET", "/api/" + endpoint + query)
+        assert code == 200 and response["provider_prefs"] == prefs
+        assert ("urls" in response) == (endpoint == "status")
+    assert paths == ["/api/v1/runtime-status", "/api/v1/runtime-status",
+                     "/api/v1/runtime-status?viewer=panel&swr=1", "/api/v1/runtime-status?viewer=dashboard"]
+
+
+@pytest.mark.parametrize("action", ["settings", "redetect", "login"])
+def test_antigravity_control_post_is_local_and_bridges_json(monkeypatch, action):
+    calls = []
+
+    def request(method, path, payload, **kwargs):
+        calls.append((method, path, payload))
+        return {"ok": True}
+
+    monkeypatch.setattr(control_panel, "_main_api_request", request)
+    path = "/api/antigravity/" + action
+    body = {"enabled": True, "refresh_mode": "15m"} if action == "settings" else {}
+    assert _control_request("POST", path, body, origin="https://external.example")[0] == 403
+    assert _control_request("POST", path, [1])[1]["ok"] is False
+    assert _control_request("POST", path, body) == (200, {"ok": True})
+    assert calls == [("POST", "/api/v1/providers/antigravity/" + action, body)]
+
+
+@pytest.mark.parametrize("codex,agy", [(False, True), (True, False), (False, False), (True, True)])
+def test_refresh_reports_individual_outcomes(monkeypatch, codex, agy):
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_api_request", lambda *args, **kwargs: {
+        "state": "ready" if codex else "stale", "metrics": [{"remaining_pct": 55}],
+        "refresh_results": {
+            "codex": {"ok": codex, "message": None if codex else "超时"},
+            "antigravity": {"ok": agy, "message": None if agy else "请求受限"},
+        },
+    })
+    code, outcome = _control_request("POST", "/api/refresh-status")
+    assert code == 200 and outcome["ok"] == (codex or agy)
+    assert [result["ok"] for result in outcome["results"]] == [codex, agy]
+    assert ("Codex 已刷新" if codex else "Codex 超时") in outcome["message"]
+    assert ("Antigravity 已刷新" if agy else "Antigravity 请求受限") in outcome["message"]

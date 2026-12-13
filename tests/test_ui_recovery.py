@@ -85,3 +85,31 @@ def test_manual_sync_discards_older_poll_response(page):
     page.wait_for_function("document.querySelector('[data-metric-percent]')?.textContent === '51%'")
     page.evaluate("window.finishOld()")
     assert page.locator("[data-metric-percent]").inner_text() == "51%"
+
+
+def test_hidden_dashboard_tab_pauses_polling_and_resumes_when_visible(page):
+    page.add_init_script("""
+        window.calls = 0;
+        window.simHidden = false;
+        Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get: () => (window.simHidden ? 'hidden' : 'visible')
+        });
+        window.fetch = () => {
+            window.calls++;
+            return Promise.resolve(new Response(JSON.stringify(%s)));
+        };
+    """ % json.dumps(dashboard_payload()))
+    page.goto("http://tokenbi.test/dashboard")
+    assert page.evaluate("window.calls") == 1
+    page.evaluate("""() => {
+        window.simHidden = true;
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    page.clock.run_for(60000)
+    assert page.evaluate("window.calls") == 1
+    page.evaluate("""() => {
+        window.simHidden = false;
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    assert page.evaluate("window.calls") >= 2
