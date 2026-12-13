@@ -4,7 +4,7 @@
 
 1.2.9 接入本机 Antigravity CLI（`agy`）官方多窗口额度（Gemini 与 Claude/GPT 的 5h/7d），并将菜单栏面板与局域网副屏 Web 看板升级为统一的紧凑多源布局。[更新说明](docs/RELEASE_NOTES_v1.2.9.md)、[发布验证](docs/releases/v1.2.9-verification.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
 
-即将正式发布 v1.2.9，提供 DMG、原密钥签名更新归档及版本清单；保留既有 Codex OAuth > CLI RPC > WKWebView 链路与无历史存储原则。
+已于 2026-12-13 正式发布 [v1.2.9](https://github.com/gbs00/Token_BI/releases/tag/v1.2.9)，提供 DMG、原密钥签名更新归档及版本清单，并完成公开附件校验与远端 GitHub Checks 全量回归；[发布回执](docs/releases/v1.2.9-release.md)。
 
 Token BI 是面向 Codex / Antigravity 用户的菜单栏额度工具与闲置设备副屏看板。安装后点击 Mac 菜单栏图标查看账号、剩余额度与重置时间；局域网服务自动启动，扫码即可连接副屏。隐藏面板不停止同步，退出 App 才停止本实例启动的服务。
 

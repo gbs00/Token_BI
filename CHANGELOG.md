@@ -4,14 +4,15 @@
 
 ## v1.2.9 - Antigravity 额度接入与多源看板改版
 
-日期：2026-12-13。用户已授权将本轮多源接入与视觉改版作为 v1.2.9 正式发布到 GitHub；发布前重新执行完整回归、签名构建、隔离校验及官方 Updater 安装测试，沿用原 Updater 密钥。
+日期：2026-12-13。已于 22:24:29（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.2.9)并设为最新版，发布源码 `47a12be`。沿用原 Updater 密钥，全部 5 个公开附件的无认证下载与 SHA-256 校验通过，详见[发布回执](docs/releases/v1.2.9-release.md)。
 
 - 新增本机 Antigravity CLI（`agy >= 1.5.22`）零配置自动探测与官方额度采集，展示 `Gemini · 5h/7d` 与 `Claude/GPT · 5h/7d` 四窗口剩余额度及重置倒计时；未安装或关闭时自动隐藏卡片，退出 Codex 不影响 Antigravity 展示。
 - 新增 Antigravity 独立偏好配置与同步协调器（`5m / 10m / 15m / manual`、SWR 刷新、30 秒手刷冷却、退避重试、断网保缓存、登录引导与重新检测），子进程采用最小环境变量与超时进程组清理。
 - 菜单栏桌面面板与局域网副屏 Web 看板统一升级为紧凑型多源卡片视觉（支持浅色/深色主题、分段告警配色、官方 Antigravity 图标及 iPhone 5s 横竖屏在内的多视口自适应），托盘 Tooltip 同步展示 Codex 与 Antigravity 状态。
 - 严格维护公共接口白名单与脱敏边界：放行合法短斜杠展示标签（如 `Claude/GPT · 5h`），继续拦截路径、Token、内部错误和原始 CLI 描述；不随包附带 `agy` 二进制，无新增生产依赖。
-- 验证：全量 Python / Chromium / WebKit / 原生 WKWebView 650 项、JS 18 项、Rust 29 项通过；格式、Clippy 和依赖检查通过。完整签名构建、冻结服务、深度签名、DMG 挂载及官方 Updater 的 1.2.8 → 1.2.9 隔离安装验证通过；App 39.18 MB、DMG 17.73 MB。
-- [更新说明](docs/RELEASE_NOTES_v1.2.9.md)与[发布验证](docs/releases/v1.2.9-verification.md)记录本轮构建指标、验证范围及边界；线上发布与远端 Checks 完成后另行补录发布回执。
+- 验证：本地全量 Python / Chromium / WebKit / 原生 WKWebView 650 项、JS 18 项、Rust 29 项通过；格式、Clippy 和依赖检查通过。完整签名构建、冻结服务、深度签名、DMG 挂载及官方 Updater 的 1.2.8 → 1.2.9 隔离安装验证通过；App 39.18 MB、DMG 17.73 MB。
+- 发布源码的 [GitHub Checks](https://github.com/gbs00/Token_BI/actions/runs/49121108822) 同样全部通过（含 `macos-15` 从源码重编原生 Swift 组件及 650 项 Python / 18 项 JS / 29 项 Rust 回归）。
+- [更新说明](docs/RELEASE_NOTES_v1.2.9.md)、[发布验证](docs/releases/v1.2.9-verification.md)与[发布回执](docs/releases/v1.2.9-release.md)记录本轮构建指标、验证范围及边界。
 
 ## v1.2.8 - 架构与运行效率优化
 
