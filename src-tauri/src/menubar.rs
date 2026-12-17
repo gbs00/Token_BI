@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -314,7 +314,10 @@ fn show_panel_on_main(app: &tauri::AppHandle) {
             }
         }
     }
-    let _ = window.show();
+    let was_visible = window.is_visible().unwrap_or(false);
+    if window.show().is_ok() && !was_visible {
+        let _ = window.emit_to("main", "panel-shown", ());
+    }
     let _ = window.set_focus();
 }
 
@@ -365,9 +368,10 @@ fn panel_state(
 
 fn action_route(action: &str) -> Result<(&'static str, &'static str), String> {
     match action {
-        "status" => Ok(("GET", "api/usage-status?viewer=panel&swr=1")),
+        "status" => Ok(("GET", "api/usage-status?viewer=panel")),
+        "status_swr" => Ok(("GET", "api/usage-status?viewer=panel&swr=1")),
         "details" => Ok(("GET", "api/status?viewer=panel")),
-        "refresh" => Ok(("POST", "api/refresh-status")),
+        "refresh" => Ok(("POST", "api/refresh-status?async_mode=1")),
         "login" => Ok(("POST", "api/add-account")),
         "logout" => Ok(("POST", "api/logout")),
         "antigravity_settings" => Ok(("POST", "api/antigravity/settings")),
@@ -403,7 +407,8 @@ async fn panel_action(
         return Err("本地服务尚未就绪".into());
     }
     #[cfg(target_os = "macos")]
-    let revision = matches!(action.as_str(), "status" | "details").then(|| quota_icon::begin(&app));
+    let revision = matches!(action.as_str(), "status" | "status_swr" | "details")
+        .then(|| quota_icon::begin(&app));
     let response = async {
         let mut req = state
             .client
@@ -491,6 +496,14 @@ mod tests {
         assert!(action_route("stop").is_err());
         assert_eq!(
             action_route("status").unwrap(),
+            ("GET", "api/usage-status?viewer=panel")
+        );
+        assert_eq!(
+            action_route("refresh").unwrap(),
+            ("POST", "api/refresh-status?async_mode=1")
+        );
+        assert_eq!(
+            action_route("status_swr").unwrap(),
             ("GET", "api/usage-status?viewer=panel&swr=1")
         );
         assert_eq!(

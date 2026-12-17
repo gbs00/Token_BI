@@ -144,13 +144,12 @@ export function viewModel(status) {
     state: payload?.state || 'empty',
     message: payload?.message || '',
     authenticated: Boolean(allowed && account?.status === 'active'),
+    codexSyncing: Boolean(allowed && payload?.providers?.codex?.syncing),
+    antigravityLoggingIn: Boolean(rawAgy?.enabled !== false && rawAgy?.availability === 'logging_in' && rawAgy.state !== 'error'),
     antigravity: rawAgy,
     antigravityPrefs: agyPrefs,
     showAntigravity,
     antigravityMetrics,
-    antigravitySyncing: Boolean(
-      rawAgy && rawAgy.enabled !== false
-      && (rawAgy.syncing || (rawAgy.availability === 'logging_in' && rawAgy.state !== 'error')),
-    ),
+    antigravitySyncing: Boolean(rawAgy?.enabled !== false && rawAgy?.syncing),
   };
 }

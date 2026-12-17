@@ -1,6 +1,9 @@
 (function () {
   var localPollIntervalMs = 15000;
-  var fastPollIntervalMs = 3000;
+  var fastPollIntervalMs = 1200;
+  var tracker = window.TokenBIRefresh.createTracker();
+  var pendingResume = false;
+  var pollingFast = false;
   var timerId = null;
   var countdownTimerId = null;
   var tickTimerId = null;
@@ -94,10 +97,12 @@
     return "最近同步：" + pad2(targetDate.getHours()) + ":" + pad2(targetDate.getMinutes());
   }
 
-  function dashboardApiUrl(forceRefresh) {
+  function dashboardApiUrl(forceRefresh, swr) {
     var accountId = document.body.getAttribute("data-dashboard-account-id") || queryParam("account_id") || "";
     var url = forceRefresh ? "/api/v1/dashboard/refresh" : "/api/v1/dashboard";
-    if (accountId) url += "?account_id=" + encodeURIComponent(accountId);
+    if (forceRefresh) url += "?async_mode=1";
+    else if (swr) url += "?swr=1";
+    if (accountId) url += (url.indexOf("?") < 0 ? "?" : "&") + "account_id=" + encodeURIComponent(accountId);
     return url;
   }
 
@@ -217,7 +222,7 @@
     syncing = next;
     var button = document.querySelector("[data-refresh-link]");
     var label = document.querySelector("[data-refresh-label]");
-    if (button) button.disabled = next;
+    if (button) button.setAttribute("aria-busy", next ? "true" : "false");
     if (label) label.textContent = next ? "同步中…" : "同步额度";
   }
 
@@ -314,13 +319,11 @@
     titleWrap.appendChild(tagEl);
     head.appendChild(titleWrap);
 
-    if (cfg.badge) {
-      var badgeEl = document.createElement("span");
-      badgeEl.className = "provider-badge";
-      badgeEl.setAttribute("data-provider-badge", cfg.id);
-      badgeEl.textContent = cfg.badge;
-      head.appendChild(badgeEl);
-    }
+    var badgeEl = document.createElement("span");
+    badgeEl.className = "provider-badge";
+    badgeEl.setAttribute("data-provider-badge", cfg.id);
+    head.appendChild(badgeEl);
+    updateBadge(head, cfg);
 
     var card = document.createElement("div");
     card.className = "quota-group-card";
@@ -355,7 +358,14 @@
     return article;
   }
 
-  function renderProviders(payload) {
+  function updateBadge(article, cfg) {
+    var badge = article.querySelector("[data-provider-badge]");
+    if (badge.textContent !== cfg.badge) badge.textContent = cfg.badge;
+    badge.hidden = !cfg.badge;
+    badge.className = "provider-badge" + (cfg.badge === "更新中…" ? " syncing" : "");
+  }
+
+  function renderProviders(payload, codexSyncing, waitingForCodex) {
     var main = document.querySelector(".main");
     if (!main) return false;
 
@@ -365,15 +375,15 @@
     var agyRows = showAgy ? flattenProviderGroups(agy) : [];
 
     var cards = [];
-    if (codexRows.length > 0 || showAgy) {
+    if (codexRows.length > 0 || codexSyncing || showAgy) {
       cards.push({
         id: "codex",
         name: "Codex",
-        tag: payload.account && payload.account.masked_email ? payload.account.masked_email : "未连接",
-        badge: payload.state === "stale" && codexRows.length ? "上次记录" : "",
+        tag: payload.account && payload.account.masked_email ? payload.account.masked_email : waitingForCodex ? "同步中" : "未连接",
+        badge: codexSyncing ? "更新中…" : payload.state === "stale" && codexRows.length ? "上次记录" : "",
         rows: codexRows,
         resetsText: codexRows.length ? formatStoredResets(payload.reset_credits) : "",
-        emptyText: "未连接 Codex 账号，请在 Mac 端登录后查看额度。"
+        emptyText: waitingForCodex ? "等待同步 Codex 额度" : "未连接 Codex 账号，请在 Mac 端登录后查看额度。"
       });
     }
     if (showAgy) {
@@ -428,9 +438,10 @@
 
     for (var i = 0; i < cards.length; i++) {
       var cardCfg = cards[i];
-      var cardKey = JSON.stringify(cardCfg);
+      var cardKey = JSON.stringify([cardCfg.tag, cardCfg.rows, cardCfg.resetsText, cardCfg.rows.length ? "" : cardCfg.emptyText]);
       var currentCard = grid.querySelector('[data-provider-card="' + cardCfg.id + '"]');
       if (currentCard && lastCardKeys[cardCfg.id] === cardKey) {
+        updateBadge(currentCard, cardCfg);
         if (grid.children[i] !== currentCard) {
           grid.insertBefore(currentCard, grid.children[i] || null);
         }
@@ -444,7 +455,7 @@
       }
       lastCardKeys[cardCfg.id] = cardKey;
     }
-    return Boolean(showAgy && agy && agy.syncing);
+
   }
 
   function updateDashboard(payload) {
@@ -454,8 +465,11 @@
     } else {
       document.body.removeAttribute("data-dashboard-account-id");
     }
+    var providers = payload.providers || {};
+    var codexSyncing = Boolean(providers.codex && providers.codex.syncing);
+    var waitingForCodex = codexSyncing && payload.state !== "reauth_required" && payload.state !== "source_changed";
     var accountName = document.querySelector("[data-account-name]");
-    if (accountName) accountName.textContent = payload.account && payload.account.masked_email ? payload.account.masked_email : "未登录";
+    if (accountName) accountName.textContent = payload.account && payload.account.masked_email ? payload.account.masked_email : waitingForCodex ? "同步中" : "未登录";
     var sourceLabelNode = document.querySelector("[data-source-label]");
     if (sourceLabelNode) sourceLabelNode.textContent = sourceLabel(payload.summary && payload.summary.source_type);
     var sourceDetailNode = document.querySelector("[data-source-detail]");
@@ -476,7 +490,7 @@
       }
     }
     setMessageBanner(payload.message || "");
-    var agySyncing = renderProviders(payload);
+    renderProviders(payload, codexSyncing, waitingForCodex);
     var nextSyncAt = payload.summary && payload.summary.next_sync_at;
     if (nextSyncAt) startCountdown(new Date(nextSyncAt).getTime(), "");
     else {
@@ -485,7 +499,7 @@
       if (countdown) countdown.textContent = "--:--";
     }
     scheduleLayout();
-    return agySyncing;
+    return Boolean(codexSyncing || (providers.antigravity && providers.antigravity.syncing));
   }
 
   function tickResets() {
@@ -545,6 +559,7 @@
 
   function pauseTimers() {
     pageHidden = true;
+    pendingResume = false;
     if (timerId) {
       window.clearTimeout(timerId);
       timerId = null;
@@ -564,6 +579,7 @@
   }
 
   function resumeTimers() {
+    if (!pageHidden) return;
     pageHidden = false;
     startTickTimer();
     tickClockLabels();
@@ -633,24 +649,34 @@
     };
   }
 
+  function afterRequest() {
+    if (pendingResume && !isPageHidden()) {
+      pendingResume = false;
+      fetchDashboard({ resume: true });
+    } else scheduleRefresh(pollingFast ? fastPollIntervalMs : localPollIntervalMs);
+  }
+
   function fetchDashboard(options) {
     var forceRefresh = Boolean(options && options.forceRefresh);
     var isResume = Boolean(options && options.resume);
     if (isPageHidden() && !forceRefresh && !isResume) return;
-    if (forceRefresh && syncing) return;
+    if (forceRefresh && syncing) { showToast("正在同步，请稍候"); return; }
     if (activeRequest) {
       if (!forceRefresh && !isResume) return;
-      if (activeRequest.forceRefresh) return;
+      if (activeRequest.forceRefresh) { pendingResume = isResume; return; }
       activeRequest.cancel();
     }
     window.clearTimeout(timerId);
     timerId = null;
     var serial = ++requestSerial;
     var timeoutMs = forceRefresh ? 50000 : 8000;
-    if (forceRefresh) setSyncing(true);
+    if (forceRefresh) {
+      setSyncing(true);
+      showToast("正在更新额度…");
+    }
 
     var cancelFn = sendJsonRequest(
-      dashboardApiUrl(forceRefresh),
+      dashboardApiUrl(forceRefresh, isResume),
       forceRefresh ? "POST" : "GET",
       timeoutMs,
       function (payload) {
@@ -659,34 +685,29 @@
         if (forceRefresh) setSyncing(false);
         if (!payload || !payload.state || !Array.isArray(payload.metrics)) {
           handleFetchError(forceRefresh);
-          scheduleRefresh(localPollIntervalMs);
+          afterRequest();
           return;
         }
-        var agySyncing = updateDashboard(payload);
-        if (forceRefresh) {
-          var agyRes = payload.refresh_results && payload.refresh_results.antigravity;
-          if (payload.state === "ready" && payload.metrics.length) {
-            var suffix = "";
-            if (agyRes && agyRes.cached) {
-              suffix = "（Antigravity 已是最新缓存）";
-            } else if (agyRes && !agyRes.ok && agyRes.availability === "available") {
-              suffix = "（Antigravity 暂未更新）";
-            }
-            showToast("额度已同步，数据源 " + sourceLabel(payload.summary && payload.summary.source_type) + suffix, false);
-          } else if (agyRes && agyRes.ok) {
-            showToast(agyRes.cached ? "Antigravity 已是最新缓存" : "Antigravity 额度已同步", false);
-          } else {
-            showToast(payload.message || "本次同步未成功，将自动重试", true);
-          }
+        pollingFast = updateDashboard(payload);
+        if (forceRefresh && payload.refresh_requests) {
+          showToast(tracker.begin(payload.refresh_requests));
+        } else if (forceRefresh) {
+          tracker.reset();
+          var legacy = window.TokenBIRefresh.legacyFeedback(
+            payload, payload.reset_credits, sourceLabel(payload.summary && payload.summary.source_type)
+          );
+          showToast(legacy.message, legacy.danger);
         }
-        scheduleRefresh(agySyncing ? fastPollIntervalMs : localPollIntervalMs);
+        var outcome = tracker.settle(payload);
+        if (outcome) showToast(outcome.message, outcome.danger);
+        afterRequest();
       },
       function () {
         if (serial !== requestSerial) return;
         activeRequest = null;
         if (forceRefresh) setSyncing(false);
         handleFetchError(forceRefresh);
-        scheduleRefresh(localPollIntervalMs);
+        afterRequest();
       }
     );
 
@@ -714,7 +735,7 @@
   });
   window.addEventListener("pagehide", function () { pauseTimers(); });
   window.addEventListener("online", function () {
-    if (!isPageHidden()) fetchDashboard({ resume: true });
+    fetchDashboard();
   });
   window.addEventListener("pageshow", function (event) {
     if (event.persisted || pageHidden) resumeTimers();
@@ -726,6 +747,6 @@
   tickClockLabels();
   if (!isPageHidden()) {
     startTickTimer();
-    fetchDashboard();
+    fetchDashboard({ resume: true });
   }
 })();

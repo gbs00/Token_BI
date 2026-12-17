@@ -386,7 +386,7 @@ def test_runtime_status_reports_only_last_successful_usage(app) -> None:
     assert before["usage"]["has_data"] is False
 
     client.post(f"/api/v1/dashboard/refresh?account_id={account_id}")
-    after = client.get("/api/v1/runtime-status").json()
+    after = client.get("/api/v1/runtime-status?viewer=panel").json()
 
     assert after["account"]["account_id"] == account_id
     assert after["usage"]["state"] == "ready"
@@ -757,3 +757,107 @@ def test_dashboard_html_applies_same_public_sanitization_as_json(app, monkeypatc
     assert "/Users/private" not in html
     assert "rawperson@example.org" not in html
     assert "rawp****@example.org" in html
+
+
+@pytest.mark.parametrize("fast", ["codex", "antigravity"])
+def test_ten_viewers_manual_and_timers_share_jobs_and_publish_independently(app, agy_stub, monkeypatch, fast):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+
+    container = app.state.container
+    _create_account_with_context(app)
+    codex, agy = container.usage_sync_coordinator, container.antigravity_sync_coordinator
+    monkeypatch.setattr(agy, "_connector", agy_stub)
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(codex, "_now", lambda: now)
+    monkeypatch.setattr(agy, "_now", lambda: now)
+    agy.start()
+    agy.update_preferences(enabled=True)
+    agy.refresh()
+    codex.refresh()
+    codex.start()
+    agy_stub.fetch_usage.reset_mock()
+    original = container.usage_service.prepare_dashboard
+    calls = []
+    releases = {name: threading.Event() for name in ("codex", "antigravity")}
+    slow = next(name for name in releases if name != fast)
+
+    def prepare(account_id):
+        calls.append(account_id)
+        assert releases["codex"].wait(5)
+        return original(account_id)
+
+    def fetch():
+        assert releases["antigravity"].wait(5)
+        return agy_stub.fetch_usage.return_value
+
+    monkeypatch.setattr(container.usage_service, "prepare_dashboard", prepare)
+    agy_stub.fetch_usage.side_effect = fetch
+    now += timedelta(seconds=720)
+    barrier = threading.Barrier(10, timeout=3)
+
+    def read(i):
+        client = local_client(app)
+        barrier.wait()
+        if i % 2:
+            return client.post("/api/v1/dashboard/refresh?async_mode=1").json()
+        if i == 0:
+            codex.web_event("wake")
+            return client.get("/api/v1/runtime-status?viewer=panel&swr=1").json()["dashboard"]
+        return client.get("/api/v1/dashboard?swr=1").json()
+
+    client = local_client(app)
+    try:
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            responses = list(pool.map(read, range(10)))
+        assert len(calls) == agy_stub.fetch_usage.call_count == 1
+        ids = {}
+        for response in responses:
+            assert "identity_key" not in json.dumps(response) and "session_storage_path" not in json.dumps(response)
+            for name, provider in response["providers"].items():
+                assert provider["syncing"] and provider["attempt_status"] == "running"
+                assert provider["state"] == ("stale" if name == "codex" else "ready") and provider["groups"]
+                assert ids.setdefault(name, provider["attempt_id"]) == provider["attempt_id"]
+                if "refresh_requests" in response:
+                    admission = response["refresh_requests"][name]
+                    assert set(admission) == {"status", "attempt_id", "retry_after_seconds"}
+                    assert admission["status"] in ("started", "joined") and admission["attempt_id"] == ids[name]
+        for name in (fast, slow):
+            releases[name].set()
+            deadline = time.monotonic() + 2
+            while True:
+                providers = client.get("/api/v1/dashboard").json()["providers"]
+                if not providers[name]["syncing"]:
+                    break
+                assert time.monotonic() < deadline
+            assert providers[name]["attempt_id"] == ids[name]
+            assert providers[name]["attempt_status"] == "success"
+            if name == fast:
+                assert providers[slow]["syncing"]
+        assert len(calls) == agy_stub.fetch_usage.call_count == 1
+    finally:
+        for event in releases.values():
+            event.set()
+
+
+def test_dashboard_swr_opt_in_both_sources_and_async_admission_whitelist(app, monkeypatch):
+    container = app.state.container
+    client = local_client(app)
+    calls = []
+    for name, source in (("codex", container.usage_sync_coordinator),
+                         ("antigravity", container.antigravity_sync_coordinator)):
+        monkeypatch.setattr(source, "maybe_trigger_swr", lambda *a, n=name: calls.append(n))
+        monkeypatch.setattr(source, "trigger_refresh", lambda *a: {
+            "status": "backoff", "retry_after_seconds": 10, "identity_key": "private",
+        })
+    client.get("/api/v1/dashboard")
+    assert calls == []
+    client.get("/api/v1/dashboard?swr=1")
+    assert calls == ["codex", "antigravity"]
+    payload = client.post("/api/v1/dashboard/refresh?async_mode=1").json()
+    assert all(item == {"status": "backoff", "attempt_id": None, "retry_after_seconds": 10}
+               for item in payload["refresh_requests"].values())
+    assert not any(p["syncing"] for p in payload["providers"].values())
+    assert "private" not in json.dumps(payload)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Optional
 
 from app.models.account import AccountRecord, AccountStatus, same_account_identity
@@ -71,9 +72,9 @@ class UsageService:
             raise
         return payload
 
-    def commit_dashboard(self, payload: DashboardPayload, revision: int) -> DashboardPayload:
+    def commit_dashboard(self, payload: DashboardPayload, revision: int, *, guard=nullcontext) -> DashboardPayload:
         account = self._account_service.commit_synced_account(
-            payload.account, revision, validated=payload.state == PageState.READY,
+            payload.account, revision, validated=payload.state == PageState.READY, guard=guard,
         )
         return payload.model_copy(update={"account": account}) if account else self.empty_dashboard()
 
@@ -99,10 +100,10 @@ class UsageService:
     def current_account(self, account_id: Optional[str] = None) -> Optional[AccountRecord]:
         return self._account_service.preferred_account(account_id) if self.access_state()[0] else None
 
-    def mark_account_expired(self, account_id: str) -> Optional[AccountRecord]:
+    def mark_account_expired(self, account_id: str, *, guard=nullcontext) -> Optional[AccountRecord]:
         return self._account_service.update_account_status(
             account_id,
-            AccountStatus.EXPIRED.value,
+            AccountStatus.EXPIRED.value, guard=guard,
         )
 
     def empty_dashboard(self, message: Optional[str] = None) -> DashboardPayload:

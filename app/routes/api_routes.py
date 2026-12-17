@@ -6,11 +6,12 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from app.models.account import AccountStatus, CreateAccountRequest
 from app.models.usage_snapshot import DashboardPayload, PageState
 from app.services.provider_prefs import RefreshMode
+from app.services.refresh_request import RequestStatus, refresh_request
 from app.services.usage_connectors import mask_identity
 from app.http_access import allows_local_management
 
@@ -44,6 +45,12 @@ class AntigravitySettings(BaseModel):
     refresh_mode: Optional[RefreshMode] = None
 
 
+class RefreshRequest(BaseModel):
+    status: RequestStatus
+    attempt_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,48}$")
+    retry_after_seconds: int = Field(default=0, ge=0)
+
+
 # Explicit nested includes keep future internal fields private by default.
 _SUMMARY = {"updated_at", "last_attempt_at", "last_success_at", "next_sync_at",
             "source_type", "source_detail", "connector_name", "is_estimated"}
@@ -52,6 +59,7 @@ _METRICS = {"__all__": {"metric_type", "label", "key", "group_id", "remaining_pc
 _RESETS = {"available_count", "expires_at", "details_stale", "details_updated_at"}
 _PROVIDER = {
     "provider_id": True, "label": True, "state": True, "availability": True, "enabled": True,
+    "attempt_id": True, "attempt_status": True,
     "syncing": True, "message": True, "account_label": True, "cli_version": True, "refresh_mode": True,
     "summary": _SUMMARY, "reset_credits": _RESETS,
     "groups": {"__all__": {"group_id": True, "label": True, "metrics": _METRICS}},
@@ -170,9 +178,9 @@ def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = F
 
 
 @router.get("/dashboard")
-def get_dashboard(request: Request, account_id: Optional[str] = None) -> dict:
+def get_dashboard(request: Request, account_id: Optional[str] = None, swr: bool = False) -> dict:
     container = request.app.state.container
-    payload = container.get_aggregated_dashboard(account_id=account_id, viewer="dashboard")
+    payload = container.get_aggregated_dashboard(account_id=account_id, viewer="dashboard", trigger_swr=swr)
     return _public_dashboard(payload)
 
 
@@ -477,9 +485,23 @@ def antigravity_login(request: Request) -> dict:
 
 
 @router.post("/dashboard/refresh")
-def refresh_dashboard(request: Request, account_id: Optional[str] = None) -> dict:
+def refresh_dashboard(request: Request, account_id: Optional[str] = None, async_mode: bool = False) -> dict:
     container = request.app.state.container
     agy = container.antigravity_sync_coordinator
+    if async_mode:
+        requests = {}
+        for name, trigger in (
+            ("codex", lambda: container.usage_sync_coordinator.trigger_refresh(account_id)),
+            ("antigravity", agy.trigger_refresh),
+        ):
+            try:
+                requests[name] = RefreshRequest.model_validate(trigger()).model_dump()
+            except Exception:
+                requests[name] = refresh_request("unavailable")
+        result = _public_dashboard(container.get_aggregated_dashboard(account_id=account_id))
+        result["refresh_requests"] = requests
+        return result
+
     previous = agy.get_snapshot().summary.last_success_at
     failures = set()
     # Let both coordinators join their respective in-flight jobs independently.

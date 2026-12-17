@@ -187,11 +187,13 @@ def verify(bundle: Path) -> None:
                 main_port = status["port"]
                 assert request(main_port, "/api/v1/health")["version"] == expected
                 with opener.open(f"http://127.0.0.1:{main_port}/dashboard", timeout=5) as response:
-                    assert "20261213-clam-multi" in response.read().decode()
+                    assert "20261217-swr" in response.read().decode()
                 with opener.open(f"http://127.0.0.1:{main_port}/static/css/dashboard.css", timeout=5) as response:
                     assert b".provider-grid" in response.read()
                 with opener.open(f"http://127.0.0.1:{main_port}/static/js/dashboard.js", timeout=5) as response:
                     assert b"visualViewport" in response.read()
+                with opener.open(f"http://127.0.0.1:{main_port}/static/js/refresh.js", timeout=5) as response:
+                    assert b"TokenBIRefresh" in response.read()
                 with opener.open(f"http://127.0.0.1:{main_port}/static/img/provider-antigravity.png", timeout=5) as response:
                     assert response.read().startswith(b"\x89PNG")
                 pairing = request(control_port, "/api/pairing?kind=fixed")
@@ -213,6 +215,13 @@ def verify(bundle: Path) -> None:
                 assert reconnecting["state"] == "stale" and reconnecting["metrics"] == current["metrics"]
                 assert reconnecting["summary"]["last_success_at"] == current["summary"]["last_success_at"]
                 offline.clear()
+                refresh = request(control_port, "/api/refresh-status?async_mode=1", "POST")
+                assert refresh["async_mode"] is True
+                assert {"codex", "antigravity"} <= refresh["refresh_requests"].keys()
+                # 恢复上游后，先等本次失败的退避期结束，再验证同步刷新。
+                delay = refresh["refresh_requests"]["codex"]["retry_after_seconds"]
+                assert 0 <= delay <= 60
+                time.sleep(delay)
                 assert request(main_port, "/api/v1/dashboard/refresh", "POST")["state"] == "ready"
                 assert request(main_port, "/api/v1/account-session/logout", "POST")["action"] == "logout"
                 assert auth_file.read_text() == auth, "Logout changed external credentials"

@@ -558,16 +558,23 @@ def _logout_account_flow() -> dict:
     }
 
 
-def _refresh_live_accounts() -> dict:
+def _refresh_live_accounts(async_mode: bool = False) -> dict:
     running, _ = _main_server_running()
     if not running:
         return {"ok": False, "message": "Token BI is not running. Start it first."}
 
     # The coordinator owns the current account and source priority, not saved records.
     try:
-        payload = _main_api_request("POST", "/api/v1/dashboard/refresh", payload={}, timeout=50)
+        path = "/api/v1/dashboard/refresh" + ("?async_mode=1" if async_mode else "")
+        timeout = 5 if async_mode else 50
+        # A timed-out POST may still be running on an older server. Never resend it.
+        payload = _main_api_request("POST", path, payload={}, timeout=timeout)
     except RuntimeError as exc:
         return {"ok": False, "message": str(exc), "results": []}
+    if async_mode and isinstance(payload.get("refresh_requests"), dict):
+        dashboard = dict(payload)
+        requests = dashboard.pop("refresh_requests")
+        return {"ok": True, "async_mode": True, "refresh_requests": requests, "dashboard": dashboard}
     account = payload.get("account") or {}
     summary = payload.get("summary") or {}
     result = {
@@ -580,6 +587,11 @@ def _refresh_live_accounts() -> dict:
         "connector_name": summary.get("connector_name"),
         "message": payload.get("message"),
     }
+    if async_mode:
+        fallback = _legacy_async_refresh_result(payload, result)
+        if fallback is not None:
+            return fallback
+
     ready = payload.get("state") == "ready" and bool(payload.get("metrics"))
     summaries = payload.get("refresh_results") or {}
     codex = summaries.get("codex") or {}
@@ -603,6 +615,39 @@ def _refresh_live_accounts() -> dict:
         if ready else payload.get("message") or "本次同步未成功，将自动重试。"
     )
     return {"ok": ready, "message": message, "results": [result]}
+
+
+def _legacy_async_refresh_result(payload: dict, result: dict) -> dict | None:
+    """Read explicit outcomes when an older server ignored async_mode."""
+    if payload.get("ok") is False:
+        return {"ok": False, "message": payload.get("message") or "本次同步失败。", "results": []}
+    if payload.get("cached"):
+        return {"ok": False, "message": "正在显示最近缓存。", "results": [{**result, "cached": True}]}
+
+    # Keep explicit per-source outcomes, including a lone failure or cached result.
+    summaries = payload.get("refresh_results") or {}
+    reports = [{"provider_id": name, **item} for name, item in summaries.items()] or payload.get("results")
+    if reports:
+        results, messages = [], []
+        updated = False
+        for item in reports:
+            name = item.get("provider_id", "codex")
+            label = "Antigravity" if name == "antigravity" else "Codex"
+            results.append({**result, **item} if name == "codex" else item)
+            if item.get("enabled") is False or item.get("availability") in {"disabled", "not_installed"}:
+                continue
+            if item.get("ok") is False or item.get("state", "ready") != "ready":
+                detail = item.get("message") or "同步失败"
+            elif item.get("cached"):
+                detail = "使用最近缓存"
+            elif item.get("ok") or item.get("state") == "ready":
+                detail = "已刷新"
+                updated = True
+            else:
+                detail = "同步失败"
+            messages.append(detail if label in detail else f"{label} {detail}")
+        return {"ok": updated, "message": "；".join(messages) or "暂无可用数据源", "results": results}
+    return None
 
 
 def _open_url(url: str) -> tuple[int, str]:
@@ -795,7 +840,8 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/refresh-status":
             _invalidate_dashboard_url_cache()
-            self._send_json(_refresh_live_accounts())
+            async_mode = parse_qs(parsed.query).get("async_mode", [""])[0].lower() in {"1", "true", "yes"}
+            self._send_json(_refresh_live_accounts(async_mode=True) if async_mode else _refresh_live_accounts())
             return
         if parsed.path in {"/api/antigravity/settings", "/api/antigravity/redetect", "/api/antigravity/login"}:
             self._antigravity_action(parsed.path.rsplit("/", 1)[1])

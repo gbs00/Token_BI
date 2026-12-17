@@ -719,3 +719,113 @@ def test_refresh_reports_individual_outcomes(monkeypatch, codex, agy):
     assert [result["ok"] for result in outcome["results"]] == [codex, agy]
     assert ("Codex 已刷新" if codex else "Codex 超时") in outcome["message"]
     assert ("Antigravity 已刷新" if agy else "Antigravity 请求受限") in outcome["message"]
+
+
+@pytest.mark.parametrize("availability", ["disabled", "not_installed"])
+@pytest.mark.parametrize("has_metrics", [True, False])
+def test_sync_refresh_preserves_single_codex_contract(monkeypatch, availability, has_metrics):
+    calls = []
+
+    def request(method, path, payload, timeout):
+        calls.append((method, path, payload, timeout))
+        return {
+            "account": {"account_id": "acc", "masked_email": "demo****@example.com"},
+            "summary": {"source_type": "oauth", "source_detail": "usage", "connector_name": "codex_oauth"},
+            "state": "ready", "metrics": [{"remaining_pct": 55}] if has_metrics else [],
+            "refresh_results": {
+                "codex": {"ok": True, "cached": True},
+                "antigravity": {"ok": False, "availability": availability},
+            },
+        }
+
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_api_request", request)
+    code, result = _control_request("POST", "/api/refresh-status")
+    assert calls == [("POST", "/api/v1/dashboard/refresh", {}, 50)]
+    assert code == 200
+    assert result == {
+        "ok": has_metrics,
+        "message": ("状态已刷新，已获取 usage：demo****@example.com。数据源：oauth"
+                    if has_metrics else "本次同步未成功，将自动重试。"),
+        "results": [{
+            "provider_id": "codex", "account_id": "acc", "state": "ready",
+            "masked_email": "demo****@example.com", "source_type": "oauth", "source_detail": "usage",
+            "connector_name": "codex_oauth", "message": None,
+        }],
+    }
+
+
+def test_sync_refresh_retains_cached_antigravity_success(monkeypatch):
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_api_request", lambda *args, **kwargs: {
+        "state": "stale", "metrics": [], "refresh_results": {
+            "codex": {"ok": False, "message": "超时"},
+            "antigravity": {"ok": True, "cached": True, "availability": "available"},
+        },
+    })
+    result = control_panel._refresh_live_accounts()
+    assert result["ok"] is True
+    assert result["message"] == "Codex 超时；Antigravity 使用最近缓存"
+    assert result["results"][1] == {
+        "provider_id": "antigravity", "ok": True, "cached": True, "availability": "available",
+    }
+
+
+@pytest.mark.parametrize("report,expected", [
+    ({"refresh_results": {"codex": {"ok": True, "cached": True}}}, "缓存"),
+    ({"refresh_results": {"antigravity": {"ok": False}}}, "失败"),
+    ({"results": [{"state": "ready", "ok": False}]}, "失败"),
+    ({"ok": False}, "失败"),
+])
+def test_legacy_refresh_bridge_never_promotes_ready_cache(monkeypatch, report, expected):
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_api_request", lambda *args, **kwargs: {
+        "state": "ready", "metrics": [{"remaining_pct": 55}], **report,
+    })
+    result = control_panel._refresh_live_accounts(async_mode=True)
+    assert result["ok"] is False
+    assert expected in result["message"]
+    assert "已刷新" not in result["message"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_async_refresh_forwards_mode_and_accepts_legacy_sync_response(monkeypatch, legacy):
+    calls = []
+    snapshot = {"state": "ready", "metrics": [{"remaining_pct": 55}], "providers": {"codex": {"syncing": True}}}
+    requests = {"codex": {"status": "started", "attempt_id": "a", "retry_after_seconds": 0}}
+
+    def request(method, path, payload, timeout):
+        calls.append((method, path, payload, timeout))
+        return snapshot if legacy else {**snapshot, "refresh_requests": requests}
+
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_api_request", request)
+    code, result = _control_request("POST", "/api/refresh-status?async_mode=1&unknown=1")
+    assert len(calls) == 1
+    method, path, body, timeout = calls[0]
+    assert (method, path, body) == ("POST", "/api/v1/dashboard/refresh?async_mode=1", {})
+    assert timeout == 5
+    assert code == 200 and result["ok"]
+    if legacy:
+        assert "refresh_requests" not in result and result["results"][0]["state"] == "ready"
+    else:
+        assert result == {"ok": True, "async_mode": True, "refresh_requests": requests, "dashboard": snapshot}
+
+
+def test_async_refresh_timeout_does_not_resend_post(monkeypatch):
+    calls = []
+
+    def timed_out(request, timeout):
+        calls.append((request.get_method(), request.selector, timeout))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_current_main_port", lambda: 8787)
+    monkeypatch.setattr(control_panel, "open_local_url", timed_out)
+    code, result = _control_request("POST", "/api/refresh-status?async_mode=1")
+    assert len(calls) == 1
+    method, path, timeout = calls[0]
+    assert (method, path) == ("POST", "/api/v1/dashboard/refresh?async_mode=1")
+    assert timeout == 5
+    assert code == 200 and result["ok"] is False and result["results"] == []
+    assert "timed out" in result["message"]

@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import random
 import threading
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
@@ -10,6 +12,7 @@ from app.models.usage_snapshot import DashboardSummary, PageState, ProviderSnaps
 from app.services.antigravity_connector import AgyUnavailableError, AntigravityConnector, LoginStatus
 from app.services.antigravity_snapshot_store import AntigravitySnapshotStore
 from app.services.provider_prefs import REFRESH_SECONDS, ProviderPrefsStore, RefreshMode
+from app.services.refresh_request import refresh_request
 from app.services.source_errors import AnalyticsPageChangedError, SessionExpiredError
 from app.services.usage_connectors import ConnectorNetworkError, ConnectorRateLimitedError, ConnectorTimeoutError
 
@@ -17,9 +20,13 @@ from app.services.usage_connectors import ConnectorNetworkError, ConnectorRateLi
 logger = logging.getLogger(__name__)
 
 
+class _SnapshotSaveCancelled(Exception):
+    pass
+
+
 class AntigravitySyncCoordinator:
     VIEWER_TTL_SECONDS = 120
-    SWR_AGE_SECONDS = 180
+    SWR_AGE_SECONDS = 120
     COOLDOWN_SECONDS = 30
     FIRST_RETRY_SECONDS = 15
     BACKOFF_SECONDS = (300, 900, 1800)
@@ -44,6 +51,9 @@ class AntigravitySyncCoordinator:
         self._job: Optional[threading.Event] = None
         self._stopped = False
         self._generation = 0
+        self._attempt_generation = 0
+        self._attempt_id: Optional[str] = None
+        self._attempt_status: Optional[str] = None
         self._login_pending = False
         self._probing = False
         self._probe_pending = False
@@ -64,6 +74,8 @@ class AntigravitySyncCoordinator:
         self._backoff_level = 0
         self._retry_at: Optional[datetime] = None
         self._paused = False
+        self._restricted_identity: Optional[str] = None
+        self._restricted_attempt: Optional[datetime] = None
 
     def start(self) -> None:
         with self._condition:
@@ -89,8 +101,11 @@ class AntigravitySyncCoordinator:
         with self._condition:
             if trigger_swr:
                 self.maybe_trigger_swr()
+            valid = self._prefs.enabled and not self._stopped and self._attempt_generation == self._generation
             return self._current.model_copy(update={
-                "syncing": self._prefs.enabled and self._job is not None and not self._stopped,
+                "syncing": valid and self._job is not None,
+                "attempt_id": self._attempt_id if valid else None,
+                "attempt_status": self._attempt_status if valid else None,
             })
 
     def preferences(self) -> dict:
@@ -107,7 +122,6 @@ class AntigravitySyncCoordinator:
                     self._generation += 1
                     self._identity_key = None
                     self._current = self._empty()
-                    self._reset_failures()
                     self._probe_pending = False
                     if prefs.enabled:
                         self._request_probe()
@@ -166,35 +180,42 @@ class AntigravitySyncCoordinator:
 
     def maybe_trigger_swr(self) -> bool:
         with self._condition:
-            now = self._now()
-            success = self._current.summary.last_success_at
-            due = self._current.summary.next_sync_at
-            if (not self._can_start() or self._current.availability != "available" or self._paused
-                    or self._prefs.refresh_mode == "manual"
-                    or (self._retry_at and now < self._retry_at) or self._cooling_down(now)
-                    or self._network_available() is False):
+            seconds = REFRESH_SECONDS.get(self._prefs.refresh_mode)
+            if not seconds or self._paused:
                 return False
-            if success is not None:
-                if due is not None and now < due:
-                    return False
-                min_age = REFRESH_SECONDS.get(self._prefs.refresh_mode, self.SWR_AGE_SECONDS)
-                if due is None and (now - success).total_seconds() < min_age:
-                    return False
-            self._launch(probe=self._needs_probe)
-            return True
+            success = self._current.summary.last_success_at
+            if success and (self._now() - success).total_seconds() < min(self.SWR_AGE_SECONDS, seconds):
+                return False
+            return self.trigger_refresh()["status"] == "started"
+
+    def trigger_refresh(self) -> dict:
+        with self._condition:
+            if not self._prefs.enabled:
+                return refresh_request("disabled")
+            if self._stopped or self._login_pending or (self._job and self._attempt_generation != self._generation):
+                return refresh_request("unavailable")
+            if self._job:
+                return refresh_request("joined", self._attempt_id)
+            if self._current.availability not in {"available", "detecting", "probe_failed"}:
+                return refresh_request("unavailable")
+            now = self._now()
+            if self._retry_at and now < self._retry_at:
+                return refresh_request("backoff", delay=(self._retry_at - now).total_seconds())
+            if self._cooling_down(now):
+                elapsed = (now - self._current.summary.last_attempt_at).total_seconds()
+                return refresh_request("cooldown", delay=self.COOLDOWN_SECONDS - elapsed)
+            if self._network_available() is False:
+                return refresh_request("unavailable")
+            self._launch(probe=self._needs_probe or self._current.availability == "probe_failed")
+            return refresh_request("started", self._attempt_id)
 
     def refresh(self, force: bool = False) -> ProviderSnapshot:
+        # Legacy callers may still pass force. Every manual request uses the same risk limits.
         with self._condition:
-            if self._stopped or not self._prefs.enabled or self._login_pending:
-                return self.get_snapshot()
-            job = self._job
-            if not job:
-                now = self._now()
-                if (self._current.availability not in {"available", "detecting", "probe_failed"}
-                        or (not force and (self._cooling_down(now) or (self._retry_at and now < self._retry_at)))):
-                    return self.get_snapshot()
-                job = self._launch(probe=self._needs_probe or self._current.availability == "probe_failed")
-        job.wait()
+            result = self.trigger_refresh()
+            job = self._job if result["status"] in {"started", "joined"} else None
+        if job:
+            job.wait()
         return self.get_snapshot()
 
     def redetect(self) -> ProviderSnapshot:
@@ -227,7 +248,6 @@ class AntigravitySyncCoordinator:
             self._generation += 1
             self._probe_pending = False
             self._identity_key = None
-            self._reset_failures()
             self._current = self._empty("logging_in")
             return True
 
@@ -244,7 +264,7 @@ class AntigravitySyncCoordinator:
         # A result from before disable/login may still be draining. Never overlap CLI reads.
         if self._can_start():
             self._probe_pending = False
-            self._launch(probe=True)
+            self._launch(probe=True, respect_backoff=self._restricted_identity is not None)
         else:
             self._probe_pending = True
 
@@ -252,20 +272,33 @@ class AntigravitySyncCoordinator:
         # Reserve the slot under the same lock used by SWR, the timer and manual refresh.
         job = threading.Event()
         self._job = job
+        self._attempt_generation = self._generation
+        self._attempt_id = uuid.uuid4().hex
+        self._attempt_status = "running"
         self._probing = probe
         if probe:
             self._needs_probe = True
         attempt = self._now()
-        self._set_schedule(last_attempt_at=attempt, next_sync_at=self._retry_at if respect_backoff else None)
+        if not respect_backoff:
+            self._set_schedule(last_attempt_at=attempt, next_sync_at=None)
         threading.Thread(
             target=self._collect, args=(self._generation, probe, respect_backoff, attempt, job),
             name="token-bi-agy-fetch", daemon=True,
         ).start()
         return job
 
+    @contextmanager
+    def _save_guard(self, generation: int, key: str):
+        with self._condition:
+            if (generation != self._generation or self._identity_key != key
+                    or not self._prefs.enabled or self._stopped):
+                raise _SnapshotSaveCancelled()
+            yield
+
     def _collect(
         self, generation: int, probe: bool, respect_backoff: bool, attempt: datetime, job: threading.Event,
     ) -> None:
+        success = False
         try:
             version = self._current.cli_version
             if probe:
@@ -281,8 +314,9 @@ class AntigravitySyncCoordinator:
             if respect_backoff and not changed:
                 with self._condition:
                     now = self._now()
-                    if self._paused or (self._retry_at and now < self._retry_at):
+                    if self._paused or (self._retry_at and now < self._retry_at) or self._cooling_down(now):
                         return
+                    self._set_schedule(last_attempt_at=attempt, next_sync_at=None)
             if generation != self._generation:
                 return
             if self._network_available() is False:
@@ -316,9 +350,12 @@ class AntigravitySyncCoordinator:
                 })
                 self._schedule_regular()
                 ready, key = self._current, self._identity_key
+                success = True
             # Keep the job reserved while persisting, but never make a reader wait for fsync.
             try:
-                self._store.save(ready, key)
+                self._store.save(ready, key, lambda: self._save_guard(generation, key))
+            except _SnapshotSaveCancelled:
+                return
             except OSError:
                 logger.warning("antigravity_snapshot_persist_failed")
         except Exception as exc:
@@ -327,6 +364,8 @@ class AntigravitySyncCoordinator:
                     self._record_failure(exc)
         finally:
             with self._condition:
+                if generation == self._generation:
+                    self._attempt_status = "success" if success else "failed"
                 self._job = None
                 self._probing = False
                 if self._probe_pending and self._can_start():
@@ -369,7 +408,12 @@ class AntigravitySyncCoordinator:
             if changed:
                 self._current = restored or self._empty()
                 self._identity_key = login.identity_key
-                self._reset_failures()
+                # Login or toggling the provider cannot wipe a known account's risk limits.
+                if self._restricted_identity == login.identity_key:
+                    self._set_schedule(last_attempt_at=self._restricted_attempt, next_sync_at=self._retry_at)
+                    changed = False
+                else:
+                    self._reset_failures()
             self._needs_probe = False
             self._current = self._current.model_copy(update={
                 "availability": "available", "cli_version": version,
@@ -389,6 +433,9 @@ class AntigravitySyncCoordinator:
             )
             self._current = self._empty(exc.availability, cli_version=exc.version, message=msg)
             return
+        if self._identity_key:
+            self._restricted_identity = self._identity_key
+            self._restricted_attempt = self._current.summary.last_attempt_at
         limited = isinstance(exc, ConnectorRateLimitedError)
         if isinstance(exc, (ConnectorNetworkError, ConnectorTimeoutError)) and not self._retry_at and not self._paused:
             delay = self.FIRST_RETRY_SECONDS

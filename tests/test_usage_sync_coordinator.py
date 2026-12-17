@@ -405,9 +405,12 @@ def test_network_backoff_uses_15_seconds_then_60_seconds(container) -> None:
     coordinator, _, _ = _build_coordinator(container, manager, now=lambda: current)
 
     first = coordinator.refresh(account.account_id)
-    second = coordinator.refresh(account.account_id)
-
     assert first.summary.next_sync_at == current + timedelta(seconds=15)
+    assert coordinator.trigger_refresh()["status"] == "backoff"
+    assert coordinator.refresh(account.account_id) == first
+    current += timedelta(seconds=15)
+    second = coordinator.refresh(account.account_id)
+    assert manager.calls == 2
     assert second.summary.next_sync_at == current + timedelta(seconds=60)
 
 
@@ -562,6 +565,9 @@ def test_full_sync_deadline_releases_callers_and_discards_late_result(container,
         if coordinator._fetch_done.wait(0.01):
             break
     assert coordinator.get_dashboard().metrics == []
+    assert coordinator.trigger_refresh()["status"] == "backoff"
+    due = failed.summary.next_sync_at
+    monkeypatch.setattr(coordinator, "_now", lambda: due)
     assert coordinator.refresh().state == PageState.READY
 
 
@@ -628,3 +634,197 @@ def test_codex_clear_and_disconnect_do_not_cancel_inflight_antigravity(container
     assert container.antigravity_snapshot_store.snapshot_path.read_bytes() == cached
     assert container.get_aggregated_dashboard().providers["antigravity"].state == PageState.READY
     agy_stub.fetch_usage.assert_called_once()
+
+
+def _settled(sync):
+    deadline = time.monotonic() + 2
+    while sync.syncing:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    return sync.read_snapshot()
+
+
+@pytest.mark.parametrize("source,age", [("oauth", 30), ("web_session", 120), ("dom_fallback", 120)])
+def test_open_swr_source_threshold_and_manual_cooldown(container, source, age):
+    _create_active_account(container)
+    now = datetime.now(timezone.utc)
+    sync, manager, _ = _build_coordinator(container, now=lambda: now)
+    sync.refresh()
+    sync._current.summary.source_type = source
+    now += timedelta(seconds=age - 1)
+    assert not sync.maybe_trigger_swr()
+    now += timedelta(seconds=1)
+    assert sync.maybe_trigger_swr()
+    payload, state = _settled(sync)
+    assert state["attempt_status"] == "success" and payload.state == PageState.READY
+    assert sync.trigger_refresh() == {"status": "cooldown", "attempt_id": None, "retry_after_seconds": 5}
+    now += timedelta(seconds=5)
+    request = sync.trigger_refresh()
+    assert request["status"] == "started"
+    assert _settled(sync)[1]["attempt_id"] == request["attempt_id"]
+    assert manager.calls == 3
+
+
+def test_activity_recomputes_only_future_regular_deadlines(container):
+    _create_active_account(container)
+    now = datetime.now(timezone.utc)
+    sync, manager, _ = _build_coordinator(container, now=lambda: now)
+    sync.refresh()
+    sync.record_viewer_activity("icon")
+    assert sync._seconds_until_next_sync() == 180
+    now += timedelta(seconds=10)
+    sync.record_viewer_activity("dashboard")
+    assert sync._seconds_until_next_sync() == 50
+    now += timedelta(seconds=90)
+    sync.refresh()
+    assert sync._seconds_until_next_sync() == 60
+    now += timedelta(seconds=31)
+    assert sync._seconds_until_next_sync() == 149
+    sync.record_viewer_activity("panel")
+    assert sync._seconds_until_next_sync() == 29
+    now += timedelta(seconds=125)
+    assert sync._seconds_until_next_sync() == 0
+    manager.failure = _failure(ConnectorFailureCategory.RATE_LIMITED, retry_after_seconds=240)
+    sync.refresh()
+    sync.record_viewer_activity("panel")
+    sync.web_event("session_ready")
+    now += timedelta(seconds=122)
+    assert sync._seconds_until_next_sync() == 118
+    sync.record_viewer_activity("dashboard")
+    assert sync.trigger_refresh()["retry_after_seconds"] == 118
+    assert not sync.maybe_trigger_swr()
+    assert manager.calls == 3
+
+
+@pytest.mark.parametrize("category,delay", [(ConnectorFailureCategory.RATE_LIMITED, 20),
+                                             (ConnectorFailureCategory.NETWORK_ERROR, 15)])
+def test_failure_backoff_precedes_cooldown_and_swr_waits_twenty_seconds(container, category, delay):
+    _create_active_account(container)
+    now = datetime.now(timezone.utc)
+    sync, manager, _ = _build_coordinator(container, now=lambda: now)
+    manager.failure = _failure(category, retry_after_seconds=1)
+    request = sync.trigger_refresh()
+    state = _settled(sync)[1]
+    assert state["attempt_id"] == request["attempt_id"] and state["attempt_status"] == "failed"
+    assert sync.trigger_refresh() == {"status": "backoff", "attempt_id": None, "retry_after_seconds": delay}
+    now += timedelta(seconds=19)
+    assert not sync.maybe_trigger_swr()
+    assert manager.calls == 1
+    now += timedelta(seconds=1)
+    assert sync.maybe_trigger_swr()
+    _settled(sync)
+    assert manager.calls == 2
+
+
+@pytest.mark.parametrize("stage", ["account", "snapshot"])
+def test_fsync_does_not_block_reads_and_old_write_cannot_replace_new_snapshot(container, monkeypatch, stage):
+    from app.services import local_json_store
+    from concurrent.futures import ThreadPoolExecutor
+
+    _create_active_account(container)
+    sync, manager, store = _build_coordinator(container)
+    entered, release, drained = threading.Event(), threading.Event(), threading.Event()
+    original = local_json_store.os.fsync
+    calls = []
+    original_execute = sync._execute
+
+    def execute(job):
+        original_execute(job)
+        if job.generation == 0:
+            drained.set()
+
+    def slow(fd):
+        calls.append(fd)
+        if len(calls) == (1 if stage == "account" else 2):
+            entered.set()
+            assert release.wait(3)
+        return original(fd)
+
+    monkeypatch.setattr(sync, "_execute", execute)
+    monkeypatch.setattr(local_json_store.os, "fsync", slow)
+    try:
+        request = sync.trigger_refresh()
+        assert entered.wait(1)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cached, flags = pool.submit(sync.read_snapshot).result(0.5)
+        assert flags["syncing"] and flags["attempt_id"] == request["attempt_id"]
+        assert bool(cached.metrics) == (stage == "snapshot")
+        sync.disconnect()
+        container.account_service.clear_accounts()
+        sync.resume()
+        manager.identity = "new****@example.com"
+        assert sync.trigger_refresh()["status"] == "started"
+        new, flags = _settled(sync)
+        assert flags["attempt_status"] == "success"
+        saved = store.snapshot_path.read_bytes()
+    finally:
+        release.set()
+    assert drained.wait(1)
+    assert sync.get_dashboard().account == new.account
+    assert store.snapshot_path.read_bytes() == saved
+    assert store.load(new.account).metrics == new.metrics
+
+
+def test_stop_and_new_generation_never_join_draining_fetch(container):
+    _create_active_account(container)
+    sync, manager, store = _build_coordinator(container)
+    manager.started, manager.release = threading.Event(), threading.Event()
+    first = sync.trigger_refresh()
+    assert manager.started.wait(1)
+    old_done = sync._fetch_done
+    sync.stop()
+    assert sync.trigger_refresh()["status"] == "unavailable"
+    assert not sync.syncing
+    manager.release.set()
+    assert old_done.wait(1)
+    assert not store.snapshot_path.exists()
+    sync.start()
+    try:
+        deadline = time.monotonic() + 2
+        while manager.calls < 2:
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        assert _settled(sync)[1]["attempt_id"] != first["attempt_id"]
+    finally:
+        sync.stop()
+
+
+def test_deadline_covers_local_identity_before_any_upstream_call(container, monkeypatch):
+    _create_active_account(container)
+    sync, manager, store = _build_coordinator(container)
+    sync.SYNC_TIMEOUT_SECONDS = 0.1
+    release = threading.Event()
+
+    def slow_identity():
+        assert release.wait(2)
+
+    monkeypatch.setattr(manager, "local_identity", slow_identity)
+    try:
+        assert sync.trigger_refresh()["status"] == "started"
+        payload, flags = _settled(sync)
+        assert payload.state == PageState.ERROR and flags["attempt_status"] == "failed"
+    finally:
+        release.set()
+    assert sync._fetch_done.wait(1)
+    assert not store.snapshot_path.exists() and manager.calls == 0
+
+
+def test_distinct_accounts_and_access_revisions_cannot_join_or_publish(container):
+    first = _create_active_account(container)
+    second = _create_active_account(container)
+    sync, manager, store = _build_coordinator(container)
+    manager.started, manager.release = threading.Event(), threading.Event()
+    request = sync.trigger_refresh(first.account_id)
+    assert manager.started.wait(1)
+    try:
+        assert sync.trigger_refresh(first.account_id)["attempt_id"] == request["attempt_id"]
+        assert sync.trigger_refresh(second.account_id)["status"] == "unavailable"
+        assert not sync.read_snapshot(second.account_id)[1]["syncing"]
+        container.account_service.set_access_enabled(False)
+        container.account_service.set_access_enabled(True)
+        assert sync.trigger_refresh(first.account_id)["status"] != "joined"
+    finally:
+        manager.release.set()
+    assert sync._fetch_done.wait(1)
+    assert not store.snapshot_path.exists()
+    assert not sync.get_dashboard(first.account_id).metrics

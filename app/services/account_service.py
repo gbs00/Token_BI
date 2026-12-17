@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Optional
 
 from app.config import Settings
 from app.models.account import AccountRecord, AccountStatus, CreateAccountRequest
-from app.services.local_json_store import quarantine_json, write_private_json
+from app.services.local_json_store import quarantine_json, staged_private_json, write_private_json
 
 
 class AccountService:
@@ -79,22 +81,38 @@ class AccountService:
             return raw.get("access_enabled", True) is True, int(raw.get("access_revision", 0))
 
     def set_access_enabled(self, enabled: bool) -> None:
-        with self._lock:
-            raw = self._read_payload()
-            raw["access_enabled"] = enabled
-            raw["access_revision"] = int(raw.get("access_revision", 0)) + 1
+        while True:
+            original = self._read_payload()
+            raw = {**original, "access_enabled": enabled, "access_revision": original.get("access_revision", 0) + 1}
             if enabled:
                 raw.pop("recovery_required", None)
-            self._write_payload(raw)
+            with staged_private_json(self._settings.accounts_file, raw) as temporary:
+                with self._lock:
+                    if self._read_payload() != original:
+                        continue
+                    os.replace(temporary, self._settings.accounts_file)
+                    self._cached_payload = self._cached_version = None
+                    return
+
+    def _publish_accounts(self, accounts, original, guard) -> None:
+        updated = {**original, "accounts": [item.model_dump(mode="json") for item in accounts]}
+        with staged_private_json(self._settings.accounts_file, updated) as temporary:
+            # Order is coordinator -> account. Never hold either lock across fsync.
+            with guard(), self._lock:
+                if self._read_payload() != original:
+                    raise RuntimeError("Account metadata changed during sync")
+                os.replace(temporary, self._settings.accounts_file)
+                self._cached_payload = self._cached_version = None
 
     def commit_synced_account(
-        self, proposed: AccountRecord, revision: int, *, validated: bool = True,
+        self, proposed: AccountRecord, revision: int, *, validated: bool = True, guard=nullcontext,
     ) -> Optional[AccountRecord]:
         # 校验接入代次，避免退出后迟到的采集结果重新创建账号。
         with self._lock:
             if self.access_state() != (True, revision):
                 return None
-            accounts = self._read_accounts()
+            original = self._read_payload()
+            accounts = [AccountRecord.model_validate(item) for item in original["accounts"]]
             index = next((i for i, item in enumerate(accounts) if item.account_id == proposed.account_id), None)
             if index is None and proposed.account_id != "acc_local_codex":
                 return None
@@ -112,8 +130,8 @@ class AccountService:
                 accounts.append(committed)
             else:
                 accounts[index] = committed
-            self._write_accounts(accounts)
-            return committed
+        self._publish_accounts(accounts, original, guard)
+        return committed
 
     def list_accounts(self) -> list[AccountRecord]:
         with self._lock:
@@ -254,9 +272,11 @@ class AccountService:
         account_id: str,
         status: str,
         update_validation_time: bool = False,
+        *, guard=nullcontext,
     ) -> Optional[AccountRecord]:
         with self._lock:
-            accounts = self._read_accounts()
+            original = self._read_payload()
+            accounts = [AccountRecord.model_validate(item) for item in original["accounts"]]
             updated_account: Optional[AccountRecord] = None
             for index, account in enumerate(accounts):
                 if account.account_id != account_id:
@@ -275,8 +295,11 @@ class AccountService:
             if updated_account is None:
                 return None
 
-            self._write_accounts(accounts)
-            return updated_account
+            if guard is nullcontext:
+                self._write_accounts(accounts)
+                return updated_account
+        self._publish_accounts(accounts, original, guard)
+        return updated_account
 
     def update_account_identity(self, account_id: str, masked_email: str) -> Optional[AccountRecord]:
         normalized_email = masked_email.strip()

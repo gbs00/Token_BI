@@ -14,7 +14,10 @@ const request = (action, payload) => invoke('panel_action', payload === undefine
 
 let status = null, boot = { phase: 'starting', visible: true }, view = 'home', kind = 'lan';
 let busy = false, serial = 0, qrSerial = 0, qrURL = '', qrKey = '';
-let pollRunning = false, nextRead = 0, toastTimer;
+const tracker = window.TokenBIRefresh.createTracker();
+let pollRunning = false, pendingPoll = false, nextRead = 0, toastTimer, pollTimer;
+let reading = false, pendingRead = false, pendingSwr = false, posting = false;
+let lastShow = -Infinity, fastSince = null;
 let metricsKey, agyKey, resetsKey;
 
 function feedback(message) {
@@ -73,6 +76,7 @@ function render() {
   const model = viewModel(status);
   const hasMetrics = model.metrics.length > 0;
 
+  $('codex-badge').hidden = !model.codexSyncing;
   $('account').hidden = !model.account;
   $('email').textContent = model.account?.masked_email || 'Codex 账号';
   $('email').title = $('email').textContent;
@@ -82,6 +86,8 @@ function render() {
 
   const failing = ['stale', 'error', 'rate_limited', 'source_changed', 'reauth_required'].includes(model.state);
   const loginNeeded = ['reauth_required', 'source_changed'].includes(model.state);
+  const waitingForCodex = model.codexSyncing && !hasMetrics && !loginNeeded
+    && !['expired', 'invalid'].includes(model.account?.status);
   const issue = boot.phase === 'error' ? boot.message : status?.healthy === false
     ? status.health_error || '本地服务未运行，请重试。'
     : (failing ? model.message || '本次同步未成功，将自动重试。' : '');
@@ -91,10 +97,11 @@ function render() {
 
   $('empty').hidden = hasMetrics;
   $('metrics').hidden = !hasMetrics;
-  $('login').hidden = boot.phase !== 'ready' || (model.authenticated && !loginNeeded);
+  $('login').hidden = boot.phase !== 'ready' || waitingForCodex || (model.authenticated && !loginNeeded);
+  $('codex-auth-btn').hidden = waitingForCodex && !model.authenticated;
   $('empty-title').textContent = boot.phase === 'starting' ? '正在连接本地服务' : boot.phase === 'error' ? '本地服务暂不可用'
-    : !model.authenticated ? '未检测到可用账号' : '等待额度数据';
-  $('empty-copy').textContent = boot.phase !== 'ready' ? '' : !model.authenticated
+    : waitingForCodex || model.authenticated ? '等待额度数据' : '未检测到可用账号';
+  $('empty-copy').textContent = boot.phase !== 'ready' ? '' : waitingForCodex ? '等待同步 Codex 额度' : !model.authenticated
     ? model.message || '登录后即可查看 Codex 使用额度' : '等待下一次同步';
 
   renderMetrics(model.metrics);
@@ -279,7 +286,7 @@ function navigate(next) {
   $('view-title').textContent = { qr: '连接副屏', settings: '设置', diagnostics: '诊断信息' }[view] || '';
   document.querySelector('.scroll-body').scrollTop = 0;
   if (view === 'qr') void updateQR();
-  if (boot.phase === 'ready' && !busy) { nextRead = Date.now() + 15000; void readStatus(); }
+  if (boot.phase === 'ready') void readStatus();
 }
 
 async function updateQR(force = false) {
@@ -307,11 +314,47 @@ async function updateQR(force = false) {
   updateButtons();
 }
 
-async function readStatus() {
+function scheduleRead() {
+  const model = viewModel(status);
+  const fast = model.codexSyncing || model.antigravitySyncing || model.antigravityLoggingIn;
+  const now = Date.now();
+  fastSince = fast ? (fastSince ?? now) : null;
+  nextRead = now + (fast ? (now - fastSince >= 15000 ? 2500 : 1000) : 15000);
+  schedulePoll();
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  // Keep the local window/update heartbeat independent of quota reads.
+  const active = boot.visible && !document.hidden && boot.phase === 'ready' && !reading && !busy && !posting;
+  const delay = active ? Math.min(2000, Math.max(0, nextRead - Date.now())) : 2000;
+  pollTimer = setTimeout(poll, delay);
+}
+
+function settleRefresh() {
+  const outcome = tracker.settle(status?.dashboard);
+  if (outcome) feedback(outcome.message);
+}
+
+async function readStatus(swr = false) {
+  if (reading || busy || posting || boot.phase !== 'ready' || !boot.visible || document.hidden) {
+    pendingRead = true;
+    pendingSwr ||= swr;
+    return;
+  }
+  reading = true;
+  swr ||= pendingSwr;
+  pendingSwr = pendingRead = false;
   const sequence = ++serial;
+  const details = ['qr', 'diagnostics'].includes(view);
   try {
-    const next = await request(['qr', 'diagnostics'].includes(view) ? 'details' : 'status');
+    const next = await request(swr ? 'status_swr' : details ? 'details' : 'status');
     if (sequence !== serial) return;
+    if (swr && details) {
+      next.urls ??= status?.urls;
+      next.log_tail ??= status?.log_tail;
+      pendingRead = true;
+    }
     if (!next.healthy && status?.dashboard) {
       const keepCodex = next.access_enabled !== false
         && next.account?.account_id
@@ -321,51 +364,103 @@ async function readStatus() {
         next.dashboard = status.dashboard;
       } else if (prevAgy) {
         next.dashboard = {
-          account: null,
-          state: 'empty',
-          metrics: [],
-          reset_credits: null,
+          account: null, state: 'empty', metrics: [], reset_credits: null,
           providers: { antigravity: prevAgy },
         };
       }
     }
     status = next;
     render();
-    // While Antigravity SWR refresh or browser login is in-flight, poll promptly until it settles.
-    if (viewModel(status).antigravitySyncing) {
-      nextRead = Math.min(nextRead, Date.now() + 2000);
-    }
+    if (next.healthy) settleRefresh();
   } catch (error) {
     if (sequence !== serial) return;
     status = { ...status, healthy: false, health_error: `无法连接本地服务：${String(error.message || error)}` };
     render();
+  } finally {
+    reading = false;
+    scheduleRead();
+    if (pendingRead) void readStatus();
   }
 }
 
 async function poll() {
-  if (pollRunning) return;
+  if (pollRunning) { pendingPoll = true; return; }
+  clearTimeout(pollTimer);
   pollRunning = true;
   try {
+    const wasVisible = boot.visible && boot.phase === 'ready';
     boot = await invoke('panel_state');
     renderUpdate();
     if (!boot.visible && $('confirm-dialog').open) $('confirm-dialog').close();
-    if (boot.open_qr) navigate('qr');
-    if (boot.visible && !document.hidden) {
-      if (boot.phase === 'ready' && !busy && Date.now() >= nextRead) {
-        nextRead = Date.now() + 15000; await readStatus();
-      } else if (boot.phase !== 'ready') render();
-      document.querySelectorAll('[data-reset]').forEach(el => {
-        const text = resetRemaining(el.dataset.reset) || '';
-        if (el.textContent !== text) el.textContent = text;
-      });
-      renderResetCredits();
+    if (!boot.visible || document.hidden) {
+      lastShow = -Infinity;
+      fastSince = null;
+      return;
     }
+    if (boot.phase === 'ready') {
+      if (!wasVisible) pendingSwr = pendingRead = true;
+      if (pendingSwr) lastShow = Date.now();
+      if (pendingRead || (!reading && Date.now() >= nextRead)) void readStatus();
+    } else render();
+    if (boot.open_qr) navigate('qr');
+    document.querySelectorAll('[data-reset]').forEach(el => {
+      const text = resetRemaining(el.dataset.reset) || '';
+      if (el.textContent !== text) el.textContent = text;
+    });
+    renderResetCredits();
   } catch (error) { boot = { phase: 'error', message: String(error.message || error) }; render(); }
-  finally { pollRunning = false; }
+  finally {
+    pollRunning = false;
+    if (pendingPoll) { pendingPoll = false; void poll(); }
+    else schedulePoll();
+  }
+}
+
+function shown() {
+  if (Date.now() - lastShow < 350) return;
+  lastShow = Date.now();
+  pendingRead = pendingSwr = true;
+  void poll();
+}
+
+async function refresh() {
+  if (posting) { feedback('正在同步，请稍候'); return; }
+  posting = true;
+  const sequence = ++serial;
+  feedback('正在更新额度…');
+  try {
+    const result = await request('refresh');
+    if (sequence !== serial) return;
+    if (result.ok === false) {
+      tracker.reset();
+      throw new Error(result.message || '更新失败，已保留上次数据');
+    }
+    if (result.refresh_requests) {
+      feedback(tracker.begin(result.refresh_requests));
+      if (result.dashboard) {
+        status = { ...status, dashboard: result.dashboard, healthy: true };
+        render();
+        settleRefresh();
+      } else pendingRead = true;
+    } else {
+      tracker.reset();
+      posting = false;
+      await readStatus();
+      feedback(window.TokenBIRefresh.legacyFeedback(result, viewModel(status).resetCredits).message);
+    }
+  } catch (error) {
+    if (sequence === serial) { feedback(String(error.message || error)); pendingRead = true; }
+  } finally {
+    posting = false;
+    scheduleRead();
+    if (pendingRead) void readStatus();
+  }
 }
 
 async function perform(action, payload) {
   if (busy) return;
+  if (action === 'refresh') return refresh();
+  if (['logout', 'login'].includes(action)) tracker.reset();
   busy = true; ++serial; updateButtons();
   try {
     const result = await request(action, payload);
@@ -393,22 +488,15 @@ async function perform(action, payload) {
       render();
     }
     if (action === 'retry_start') { boot.phase = 'starting'; render(); }
-    else if (boot.visible && !document.hidden) await readStatus();
+    else pendingRead = true;
     if (action === 'login' || action === 'antigravity_login') feedback(result.message || '登录请求已提交');
     if (action === 'antigravity_redetect') feedback(result.message || (result.ok ? '已检测到 Antigravity CLI' : '未检测到可用的 Antigravity CLI'));
     if (action === 'antigravity_settings') feedback('Antigravity 设置已更新');
-    if (action === 'refresh') {
-      const credits = viewModel(status).resetCredits;
-      feedback(result.message && result.results?.length > 1
-        ? result.message
-        : (credits?.details_stale || storedResets(credits)?.unknown
-          ? '额度已同步，存储重置明细待同步' : '额度已同步'));
-    }
-  } catch (error) { feedback(String(error.message || error)); if (boot.phase === 'ready' && boot.visible && !document.hidden) await readStatus(); }
+  } catch (error) { feedback(String(error.message || error)); pendingRead = true; }
   finally {
     busy = false;
-    const fast = viewModel(status).antigravitySyncing;
-    nextRead = action === 'retry_start' ? 0 : Date.now() + (fast ? 2000 : 15000);
+    if (pendingRead) void readStatus();
+    if (action === 'retry_start') void poll();
     updateButtons();
   }
 }
@@ -480,8 +568,13 @@ document.addEventListener('keydown', event => {
   }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r') { event.preventDefault(); void perform('refresh'); }
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { nextRead = 0; void poll(); } });
-window.addEventListener('focus', () => { nextRead = 0; void poll(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { lastShow = -Infinity; fastSince = null; }
+  else shown();
+});
+window.addEventListener('focus', shown);
+if (native && window.__TAURI__.event?.listen) {
+  Promise.resolve(window.__TAURI__.event.listen('panel-shown', shown)).catch(() => { /* focus and visibility fallback */ });
+}
 await poll();
 if (scenario === 'qr') navigate('qr');
-setInterval(poll, 2000);

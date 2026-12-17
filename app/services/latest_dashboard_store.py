@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 
@@ -17,7 +19,7 @@ from app.models.usage_snapshot import (
     ResetCredits,
 )
 from app.services.usage_connectors import mask_identity
-from app.services.local_json_store import write_private_json
+from app.services.local_json_store import staged_private_json
 
 
 class LatestDashboardStore:
@@ -71,7 +73,7 @@ class LatestDashboardStore:
             except (ValueError, OSError, TypeError):
                 return None
 
-    def save(self, payload: DashboardPayload) -> None:
+    def save(self, payload: DashboardPayload, *, guard=nullcontext) -> None:
         if payload.account is None or payload.state != PageState.READY or not payload.metrics:
             raise ValueError("Only successful dashboard payloads can be persisted.")
 
@@ -85,8 +87,9 @@ class LatestDashboardStore:
             "reset_credits": payload.reset_credits.model_dump(mode="json") if payload.reset_credits else None,
             "detail_links": [link.model_dump(mode="json") for link in payload.detail_links],
         }
-        with self._lock:
-            write_private_json(self._snapshot_path, stored)
+        with staged_private_json(self._snapshot_path, stored) as temporary:
+            with guard(), self._lock:
+                os.replace(temporary, self._snapshot_path)
 
     def clear(self, account_id: Optional[str] = None) -> None:
         with self._lock:

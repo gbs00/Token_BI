@@ -16,6 +16,7 @@ await mkdir(output, { recursive: true });
 for (const name of ['index.html', 'panel.css', 'panel.mjs', 'model.mjs', 'onboarding.html', 'onboarding.css', 'onboarding.mjs']) {
   await copyFile(new URL(`desktop/${name}`, root), new URL(name, output));
 }
+await copyFile(new URL('app/static/js/refresh.js', root), new URL('refresh.js', output));
 await mkdir(new URL('assets/', output));
 for (const name of [...icons.map(name => `${name}.svg`), 'icon.png', 'provider-antigravity.png', 'lucide-LICENSE']) {
   await copyFile(new URL(name, assets), new URL(`assets/${name}`, output));

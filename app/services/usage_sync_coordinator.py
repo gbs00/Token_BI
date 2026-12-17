@@ -3,17 +3,20 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 from app.models.usage_snapshot import DashboardPayload, DashboardSummary, PageState
-from app.models.account import same_account_identity
+from app.models.account import AccountRecord, same_account_identity
+from app.services.refresh_request import refresh_request
 from app.services.latest_dashboard_store import LatestDashboardStore
 from app.services.source_errors import (
     AccountMismatchError,
     LiveSessionRequiredError,
     AnalyticsPageChangedError,
-    ScraperUnavailableError,
     SessionExpiredError,
 )
 from app.services.usage_connectors import (
@@ -35,7 +38,31 @@ class SyncCancelledError(Exception):
     pass
 
 
+@dataclass
+class _Attempt:
+    generation: int
+    revision: int
+    account: Optional[AccountRecord]
+    started_at: datetime
+    deadline: float
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    status: str = "running"
+    done: threading.Event = field(default_factory=threading.Event)
+    drained: threading.Event = field(default_factory=threading.Event)
+    timer: Optional[threading.Timer] = None
+
+    @property
+    def account_id(self) -> Optional[str]:
+        return self.account.account_id if self.account else None
+
+
 class UsageSyncCoordinator:
+    VIEWER_TTL_SECONDS = 120
+    ACTIVE_INTERVAL_SECONDS = 60
+    SWR_SECONDS = 30
+    HEAVY_SWR_SECONDS = 120
+    SWR_COOLDOWN_SECONDS = 20
+    MANUAL_COOLDOWN_SECONDS = 5
     SUCCESS_INTERVAL_SECONDS = 180.0
     NETWORK_FIRST_RETRY_SECONDS = 15.0
     FAILURE_RETRY_SECONDS = 60.0
@@ -54,14 +81,19 @@ class UsageSyncCoordinator:
         self._snapshot_store = snapshot_store
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._state_lock = threading.RLock()
-        self._sync_condition = threading.Condition(threading.RLock())
+        self._access_lock = threading.Lock()
+        self._changing_access = False
         self._stop_event = threading.Event()
         self._schedule_changed = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._syncing = False
+        self._job: Optional[_Attempt] = None
+        self._attempt: Optional[_Attempt] = None
+        self._retry_at: Optional[datetime] = None
+        self.last_viewer_activity_at: Optional[datetime] = None
+        self._scheduled_interval = self.SUCCESS_INTERVAL_SECONDS
         self._generation = 0
-        self._fetch_thread: Optional[threading.Thread] = None
         self._fetch_done = threading.Event()
+        self._fetch_done.set()
         self._consecutive_failures = 0
 
         account = self._usage_service.current_account()
@@ -97,8 +129,8 @@ class UsageSyncCoordinator:
 
     def stop(self) -> None:
         with self._state_lock:
-            self._generation += 1
-        self._stop_event.set()
+            self._stop_event.set()
+            self._invalidate()
         self._schedule_changed.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
@@ -106,29 +138,73 @@ class UsageSyncCoordinator:
 
     @property
     def syncing(self) -> bool:
-        with self._sync_condition:
-            return self._syncing
+        with self._state_lock:
+            return self._job is not None
+
+    def _interval(self, now: datetime) -> float:
+        if (self.last_viewer_activity_at is not None
+                and (now - self.last_viewer_activity_at).total_seconds() < self.VIEWER_TTL_SECONDS):
+            return self.ACTIVE_INTERVAL_SECONDS
+        return self.SUCCESS_INTERVAL_SECONDS
+
+    def _recalculate(self, now: datetime) -> None:
+        summary = self._current.summary
+        interval = self._interval(now)
+        if self._scheduled_interval == interval:
+            return
+        self._scheduled_interval = interval
+        if (self._retry_at is None and self._current.state == PageState.READY
+                and summary.last_success_at and summary.next_sync_at and summary.next_sync_at > now):
+            self._set_due(summary.last_success_at + timedelta(seconds=interval))
+
+    def _set_due(self, due: datetime) -> None:
+        summary = self._current.summary.model_copy(update={"next_sync_at": due})
+        self._current = self._current.model_copy(update={"summary": summary})
+        self._schedule_changed.set()
+
+    def record_viewer_activity(self, viewer: str) -> None:
+        if viewer in {"dashboard", "panel"}:
+            with self._state_lock:
+                now = self._now()
+                self.last_viewer_activity_at = now
+                self._recalculate(now)
+
+    def read_snapshot(self, account_id: Optional[str] = None) -> tuple[DashboardPayload, dict]:
+        # The cached values and their running/terminal flags belong to a single instant.
+        with self._state_lock:
+            payload = self.get_dashboard(account_id)
+            enabled, revision = self._usage_service.access_state()
+            attempt = self._attempt
+            matches = bool(enabled and attempt and attempt.revision == revision
+                           and same_account_identity(attempt.account, payload.account))
+            return payload, {
+                "enabled": enabled,
+                "syncing": matches and self._job is not None,
+                "attempt_id": attempt.id if matches else None,
+                "attempt_status": attempt.status if matches else None,
+            }
 
     def get_dashboard(self, account_id: Optional[str] = None) -> DashboardPayload:
         with self._state_lock:
             if not self._usage_service.access_state()[0]:
                 return self._usage_service.empty_dashboard()
+            self._recalculate(self._now())
             account = self._usage_service.current_account(account_id)
             current = self._current
             if account is None:
                 return current if current.account is None else self._usage_service.empty_dashboard()
             if not same_account_identity(current.account, account):
+                if current.account and current.account.account_id != account.account_id:
+                    # A viewer selecting another account cannot evict the active job/cache.
+                    return self._usage_service.empty_dashboard().model_copy(update={"account": account})
                 restored = self._snapshot_store.load(account)
-                if restored is None:
-                    current = self._with_schedule(
-                        self._usage_service.empty_dashboard(),
-                        last_attempt_at=None,
-                        last_success_at=None,
-                        next_sync_at=self._now(),
-                    ).model_copy(update={"account": account})
-                else:
-                    current = restored.model_copy(update={"state": PageState.STALE})
+                current = restored or self._usage_service.empty_dashboard()
+                current = current.model_copy(update={"account": account})
+                if restored:
+                    current = current.model_copy(update={"state": PageState.STALE})
                 self._current = current
+                self._set_due(self._retry_at or self._now())
+                current = self._current
             if (current.state == PageState.READY and current.summary.last_success_at
                     and (self._now() - current.summary.last_success_at).total_seconds()
                     > self.SUCCESS_INTERVAL_SECONDS + self.SYNC_TIMEOUT_SECONDS):
@@ -138,171 +214,277 @@ class UsageSyncCoordinator:
                 })
             return current.model_copy(update={"account": account})
 
-    def refresh(self, account_id: Optional[str] = None) -> DashboardPayload:
-        if not self._usage_service.access_state()[0]:
-            return self._usage_service.empty_dashboard()
-        with self._sync_condition:
-            if self._syncing:
-                completed = self._sync_condition.wait_for(
-                    lambda: not self._syncing, timeout=self.SYNC_TIMEOUT_SECONDS + 0.5,
-                )
-                if not completed:
-                    return self.get_dashboard(account_id).model_copy(update={
-                        "state": PageState.STALE if self.get_dashboard(account_id).metrics else PageState.ERROR,
-                        "message": "同步等待超时，Token BI 将自动重试。",
-                    })
-                return self.get_dashboard(account_id)
-            self._syncing = True
-
+    def trigger_refresh(self, account_id: Optional[str] = None) -> dict:
         with self._state_lock:
-            generation = self._generation
+            return self._request("manual", account_id)
+
+    def maybe_trigger_swr(self, account_id: Optional[str] = None) -> bool:
+        with self._state_lock:
+            return self._request("swr", account_id)["status"] == "started"
+
+    def _request(self, mode: str, account_id: Optional[str] = None) -> dict:
+        enabled, revision = self._usage_service.access_state()
+        if not enabled:
+            return refresh_request("disabled")
+        if self._stop_event.is_set() or self._changing_access:
+            return refresh_request("unavailable")
+        account = self._usage_service.current_account(account_id)
+        if self._job:
+            if self._job.revision == revision and same_account_identity(account, self._job.account):
+                return refresh_request("joined", self._job.id)
+            return refresh_request("unavailable")
+
+        now = self._now()
+        self._recalculate(now)
+        summary = self._current.summary
+        if self._retry_at and self._retry_at > now:
+            return refresh_request("backoff", delay=(self._retry_at - now).total_seconds())
+        if mode == "timer" and (not summary.next_sync_at or now < summary.next_sync_at):
+            return refresh_request("cooldown")
+        if mode == "swr" and same_account_identity(account, self._current.account):
+            heavy = {"web_session", "dom_fallback"}
+            age = (self.HEAVY_SWR_SECONDS if summary.source_type in heavy or summary.source_detail in heavy
+                   else self.SWR_SECONDS)
+            if summary.last_success_at and (now - summary.last_success_at).total_seconds() < age:
+                return refresh_request("cooldown")
+        if mode in {"manual", "swr"} and self._attempt and self._attempt.revision == revision:
+            cooldown = self.SWR_COOLDOWN_SECONDS if mode == "swr" else self.MANUAL_COOLDOWN_SECONDS
+            remaining = cooldown - (now - self._attempt.started_at).total_seconds()
+            if remaining > 0 and same_account_identity(account, self._attempt.account):
+                return refresh_request("cooldown", delay=remaining)
+
+        if not self._fetch_done.is_set():
+            # A timed-out connector may still be unwinding. Do not pile up workers.
+            return refresh_request("unavailable")
+        job = _Attempt(self._generation, revision, account, now, time.monotonic() + self.SYNC_TIMEOUT_SECONDS)
+        self._job = self._attempt = job
+        self._fetch_done = job.drained
+        job.timer = threading.Timer(self.SYNC_TIMEOUT_SECONDS, self._expire, args=(job,))
+        job.timer.daemon = True
         try:
-            return self._perform_refresh(account_id)
-        except Exception:
-            logger.error("usage_sync_commit_failed")
-            with self._state_lock:
-                if generation == self._generation:
-                    self._schedule_after_unhandled_error()
-                return self._current
-        finally:
-            with self._sync_condition:
-                self._syncing = False
-                self._sync_condition.notify_all()
+            job.timer.start()
+            threading.Thread(target=self._execute, args=(job,), name="token-bi-usage-job", daemon=True).start()
+        except RuntimeError:
+            job.timer.cancel()
+            job.drained.set()
+            self._job = None
+            job.status = "failed"
+            self._schedule_after_unhandled_error()
+            return refresh_request("unavailable")
+        return refresh_request("started", job.id)
+
+    def refresh(self, account_id: Optional[str] = None) -> DashboardPayload:
+        with self._state_lock:
+            request = self._request("sync", account_id)
+            job = self._job if request["status"] in {"started", "joined"} else None
+        if job and not job.done.wait(self.SYNC_TIMEOUT_SECONDS + 0.5):
+            current = self.get_dashboard(account_id)
+            return current.model_copy(update={
+                "state": PageState.STALE if current.metrics else PageState.ERROR,
+                "message": "同步等待超时，Token BI 将自动重试。",
+            })
+        return self.get_dashboard(account_id)
+
+    def _invalidate(self) -> None:
+        self._generation += 1
+        if self._job:
+            self._job.timer.cancel()
+            self._job.done.set()
+        self._attempt = self._job = None
+        self._fetch_done = threading.Event()
+        self._fetch_done.set()
+        self._retry_at = None
+        self._consecutive_failures = 0
+        self._schedule_changed.set()
 
     def clear(self, account_id: Optional[str] = None) -> None:
         with self._state_lock:
-            self._generation += 1
+            self._invalidate()
             self._snapshot_store.clear(account_id)
-            self._consecutive_failures = 0
             self._current = self._with_schedule(
                 self._usage_service.empty_dashboard(),
                 last_attempt_at=None,
                 last_success_at=None,
                 next_sync_at=self._now() if self._usage_service.access_state()[0] else None,
             )
-        self._schedule_changed.set()
 
     def disconnect(self) -> None:
-        with self._state_lock:
-            self._usage_service.set_access_enabled(False)
-            self.clear()
+        self._change_access(False)
 
     def resume(self) -> None:
-        with self._state_lock:
-            self._usage_service.set_access_enabled(True)
-            self._generation += 1
-            self._consecutive_failures = 0
-            current = self.get_dashboard()
-            if current.metrics:
-                current = current.model_copy(update={
-                    "state": PageState.STALE,
-                    "message": "正在重新连接账号，当前展示上次成功数据。",
-                })
-            self._current = self._with_schedule(
-                current,
-                last_attempt_at=current.summary.last_attempt_at,
-                last_success_at=current.summary.last_success_at,
-                next_sync_at=self._now(),
-            )
-        self._schedule_changed.set()
+        self._change_access(True)
+
+    def _change_access(self, enabled: bool) -> None:
+        with self._access_lock:
+            with self._state_lock:
+                self._changing_access = True
+                self._invalidate()
+            try:
+                self._usage_service.set_access_enabled(enabled)
+                with self._state_lock:
+                    if not enabled:
+                        self._snapshot_store.clear()
+                        self._current = self._usage_service.empty_dashboard()
+                        return
+                    current = self.get_dashboard()
+                    if current.metrics:
+                        current = current.model_copy(update={
+                            "state": PageState.STALE,
+                            "message": "正在重新连接账号，当前展示上次成功数据。",
+                        })
+                    self._current = current
+                    self._set_due(self._now())
+            finally:
+                with self._state_lock:
+                    self._changing_access = False
+                    self._schedule_changed.set()
 
     def web_event(self, event: str) -> None:
-        if not self._usage_service.access_state()[0]:
-            return
-        if event == "session_ready":
-            with self._state_lock:
-                self._current.summary.next_sync_at = self._now()
-        if event in {"session_ready", "wake"}:
-            self._schedule_changed.set()
+        with self._state_lock:
+            if event == "session_ready" and self._usage_service.access_state()[0] and not self._retry_at:
+                self._set_due(self._now())
+            if event in {"session_ready", "wake"}:
+                self._schedule_changed.set()
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
-            delay = self._seconds_until_next_sync()
-            if delay > 0:
-                # 使用同一个调度循环定期核对墙钟，睡眠恢复后不再等待旧的相对间隔。
-                self._schedule_changed.wait(timeout=min(delay, 5.0))
-                self._schedule_changed.clear()
-                continue
+            self._schedule_changed.clear()
             try:
-                self.refresh()
+                with self._state_lock:
+                    delay = self._seconds_until_next_sync()
+                    if delay <= 0:
+                        self._request("timer")
+                        delay = 5.0
             except Exception:
                 logger.error("usage_sync_unhandled_error")
-                self._schedule_after_unhandled_error()
+                delay = self.FAILURE_RETRY_SECONDS
+            self._schedule_changed.wait(timeout=min(delay, 5.0))
 
     def _seconds_until_next_sync(self) -> float:
-        if not self._usage_service.access_state()[0]:
-            return self.FAILURE_RETRY_SECONDS
         with self._state_lock:
-            next_sync_at = self._current.summary.next_sync_at
-        if next_sync_at is None:
-            return self.FAILURE_RETRY_SECONDS
-        return max(0.0, (next_sync_at - self._now()).total_seconds())
+            if self._job or not self._usage_service.access_state()[0]:
+                return self.FAILURE_RETRY_SECONDS
+            now = self._now()
+            self._recalculate(now)
+            due = self._retry_at or self._current.summary.next_sync_at
+            return max(0.0, (due - now).total_seconds()) if due else self.FAILURE_RETRY_SECONDS
 
-    def _perform_refresh(self, account_id: Optional[str]) -> DashboardPayload:
+    def _expire(self, job: _Attempt) -> None:
         with self._state_lock:
-            generation = self._generation
-            enabled, revision = self._usage_service.access_state()
-            if enabled:
-                changed = self._usage_service.pending_local_identity(account_id)
-                if changed is not None:
-                    # Identity is local metadata, not proof of a successful quota sync.
-                    self._current = self._usage_service.empty_dashboard()
-                    self._snapshot_store.clear()
-                    self._current = self._usage_service.commit_dashboard(
-                        self._current.model_copy(update={"account": changed}), revision,
-                    )
-        if not enabled:
-            return self.get_dashboard(account_id)
-        deadline = time.monotonic() + self.SYNC_TIMEOUT_SECONDS
-        attempt_at = self._now()
+            if self._job is not job:
+                return
+            try:
+                if (self._usage_service.access_state() == (True, job.revision)
+                        and same_account_identity(job.account, self._usage_service.current_account(job.account_id))):
+                    failure = self._normalize_failure(ConnectorTimeoutError("额度采集超过总时间上限。"))
+                    self._record_failure(failure, job.started_at, job.account_id)
+            finally:
+                self._finish(job, False)
+
+    def _finish(self, job: _Attempt, success: bool) -> None:
+        job.timer.cancel()
+        if self._job is job:
+            job.status = "success" if success else "failed"
+            self._job = None
+            self._schedule_changed.set()
+        job.done.set()
+
+    @contextmanager
+    def _guard(self, job: _Attempt):
+        with self._state_lock:
+            if (self._job is not job or job.generation != self._generation
+                    or self._usage_service.access_state() != (True, job.revision)
+                    or not same_account_identity(job.account, self._usage_service.current_account(job.account_id))):
+                raise SyncCancelledError()
+            if time.monotonic() >= job.deadline:
+                self._expire(job)
+                raise SyncCancelledError()
+            yield
+
+    def _execute(self, job: _Attempt) -> None:
+        success = False
+        try:
+            success = self._perform_refresh(job)
+        except SyncCancelledError:
+            pass
+        except Exception:
+            logger.error("usage_sync_commit_failed")
+            with self._state_lock:
+                if self._job is job and self._usage_service.access_state() == (True, job.revision):
+                    self._schedule_after_unhandled_error()
+        finally:
+            with self._state_lock:
+                job.drained.set()
+                self._finish(job, success)
+
+    def _perform_refresh(self, job: _Attempt) -> bool:
+        @contextmanager
+        def account_guard():
+            with self._guard(job):
+                yield
+                # Bootstrap may replace the temporary id with a new local account.
+                job.account = self._usage_service.current_account(job.account_id)
+
+        changed = self._usage_service.pending_local_identity(job.account_id)
+        if changed is not None:
+            with self._guard(job):
+                self._current = self._usage_service.empty_dashboard()
+                self._snapshot_store.clear()
+                pending = self._current.model_copy(update={"account": changed})
+            pending = self._usage_service.commit_dashboard(pending, job.revision, guard=account_guard)
+            with self._guard(job):
+                self._current = pending
+
+        attempt_at = job.started_at
         for attempt in range(2):
             try:
-                payload = self._fetch_with_deadline(account_id, deadline, generation)
+                with self._guard(job):
+                    account_id = job.account_id
+                payload = self._usage_service.prepare_dashboard(account_id)
                 break
             except SyncCancelledError:
-                return self.get_dashboard(account_id)
+                raise
             except Exception as exc:
                 failure = self._normalize_failure(exc)
                 if (attempt == 0 and failure.immediate_retry
-                        and deadline - time.monotonic() > self.IMMEDIATE_RETRY_SECONDS
+                        and failure.category != ConnectorFailureCategory.RATE_LIMITED
+                        and job.deadline - time.monotonic() > self.IMMEDIATE_RETRY_SECONDS
                         and self._wait_for_retry(self.IMMEDIATE_RETRY_SECONDS)):
                     attempt_at = self._now()
                     continue
-                with self._state_lock:
-                    if generation != self._generation:
-                        return self.get_dashboard(account_id)
+                if failure.category == ConnectorFailureCategory.AUTH_REQUIRED and job.account:
+                    self._usage_service.mark_account_expired(job.account_id, guard=account_guard)
+                with self._guard(job):
                     if isinstance(exc, AccountIdentityChangedError):
                         self._snapshot_store.clear()
                         self._current = self._usage_service.empty_dashboard()
-                    return self._record_failure(failure, attempt_at, account_id)
+                    self._record_failure(failure, attempt_at, job.account_id)
+                return False
 
-        with self._state_lock:
-            if generation != self._generation:
-                return self.get_dashboard(account_id)
-            payload = self._usage_service.commit_dashboard(payload, revision)
+        with self._guard(job):
+            revision = job.revision
+        payload = self._usage_service.commit_dashboard(payload, revision, guard=account_guard)
+        with self._guard(job):
             if payload.state != PageState.READY:
-                return payload
+                self._schedule_after_unhandled_error()
+                return False
             completed_at = self._now()
             payload = self._retain_reset_details(payload, completed_at)
+            self._scheduled_interval = self._interval(completed_at)
             ready = self._with_schedule(
                 payload.model_copy(update={"state": PageState.READY, "message": None}),
                 last_attempt_at=attempt_at,
                 last_success_at=completed_at,
-                next_sync_at=completed_at + timedelta(seconds=self.SUCCESS_INTERVAL_SECONDS),
+                next_sync_at=completed_at + timedelta(seconds=self._scheduled_interval),
             )
             self._current = ready
             self._consecutive_failures = 0
-            try:
-                self._snapshot_store.save(ready)
-            except OSError:
-                logger.error("usage_snapshot_persist_failed")
-        self._schedule_changed.set()
-        logger.info(
-            "usage_sync_success connector=%s source=%s",
-            ready.summary.connector_name or "unknown",
-            ready.summary.source_type,
-        )
-        return ready
+            self._retry_at = None
+        try:
+            self._snapshot_store.save(ready, guard=lambda: self._guard(job))
+        except OSError:
+            logger.error("usage_snapshot_persist_failed")
+        return True
 
     def _retain_reset_details(self, payload: DashboardPayload, now: datetime) -> DashboardPayload:
         resets = payload.reset_credits
@@ -328,56 +510,22 @@ class UsageSyncCoordinator:
             "expires_at": previous.expires_at, "details_stale": True, "details_updated_at": observed_at,
         })})
 
-    def _fetch_with_deadline(self, account_id: Optional[str], deadline: float, generation: int) -> DashboardPayload:
-        if self._fetch_thread is not None and self._fetch_thread.is_alive() and not self._fetch_done.is_set():
-            raise ConnectorTimeoutError("上次采集尚未结束。")
-        # 工作线程只采集，不写账号或缓存；超时结果不能越过提交边界。
-        done = threading.Event()
-        result: list = []
-        def collect() -> None:
-            try:
-                result.append(self._usage_service.prepare_dashboard(account_id))
-            except Exception as exc:
-                result.append(exc)
-            finally:
-                done.set()
-        self._fetch_done = done
-        self._fetch_thread = threading.Thread(target=collect, name="token-bi-usage-fetch", daemon=True)
-        self._fetch_thread.start()
-        while True:
-            if generation != self._generation or self._stop_event.is_set():
-                raise SyncCancelledError()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ConnectorTimeoutError("额度采集超过总时间上限。")
-            if done.wait(min(remaining, 0.05)):
-                if time.monotonic() > deadline:
-                    raise ConnectorTimeoutError("额度采集超过总时间上限。")
-                if isinstance(result[0], Exception):
-                    raise result[0]
-                return result[0]
-
     def _record_failure(
         self,
         failure: ConnectorFailure,
         attempt_at: datetime,
         account_id: Optional[str],
     ) -> DashboardPayload:
-        with self._state_lock:
-            self._consecutive_failures += 1
-            retry_seconds = self._retry_delay(failure, self._consecutive_failures)
-            current = self._current
+        self._consecutive_failures += 1
+        retry_seconds = self._retry_delay(failure, self._consecutive_failures)
+        current = self._current
 
         next_sync_at = self._now() + timedelta(seconds=retry_seconds)
         account = self._usage_service.current_account(account_id)
         if not same_account_identity(current.account, account):
             current = self._usage_service.empty_dashboard()
             self._snapshot_store.clear()
-        if failure.category == ConnectorFailureCategory.AUTH_REQUIRED and account is not None:
-            updated = self._usage_service.mark_account_expired(account.account_id)
-            if updated is not None:
-                account = updated
-
+        self._retry_at = next_sync_at
         page_state = self._page_state_for_failure(failure.category, has_stale=bool(current.metrics))
         message = self._public_message(failure.category, has_stale=bool(current.metrics))
         if current.metrics:
@@ -406,8 +554,7 @@ class UsageSyncCoordinator:
             last_success_at=current.summary.last_success_at,
             next_sync_at=next_sync_at,
         )
-        with self._state_lock:
-            self._current = failed
+        self._current = failed
         self._schedule_changed.set()
         logger.warning(
             "usage_sync_failed category=%s connector=%s retry_seconds=%s",
@@ -464,11 +611,12 @@ class UsageSyncCoordinator:
 
     def _schedule_after_unhandled_error(self) -> None:
         with self._state_lock:
+            self._retry_at = self._now() + timedelta(seconds=self.FAILURE_RETRY_SECONDS)
             self._current = self._with_schedule(
                 self._current,
                 last_attempt_at=self._now(),
                 last_success_at=self._current.summary.last_success_at,
-                next_sync_at=self._now() + timedelta(seconds=self.FAILURE_RETRY_SECONDS),
+                next_sync_at=self._retry_at,
             )
             self._current = self._current.model_copy(update={
                 "state": PageState.STALE if self._current.metrics else PageState.ERROR,

@@ -121,9 +121,9 @@ def test_swr_is_nonblocking_mergeable_and_checks_network(sync, clock, agy_stub):
         return ready.groups
 
     agy_stub.fetch_usage.side_effect = fetch
-    clock.advance(509)
+    clock.advance(119)
     assert not sync.maybe_trigger_swr()
-    clock.advance(181)
+    clock.advance(1)
     clock.online = False
     assert not sync.maybe_trigger_swr()
     clock.online = True
@@ -150,8 +150,9 @@ def test_manual_cooldown_and_force(sync, agy_stub, clock):
     clock.advance(1)
     sync.refresh()
     sync.refresh(force=True)
-    assert agy_stub.fetch_usage.call_count == 3
-    assert agy_stub.check_login_status.call_count == 3
+    assert sync.trigger_refresh()["status"] == "cooldown"
+    assert agy_stub.fetch_usage.call_count == 2
+    assert agy_stub.check_login_status.call_count == 2
 
 
 def test_first_failure_swr_without_success_obeys_cooldown(sync, agy_stub, clock):
@@ -237,11 +238,12 @@ def test_cache_is_atomic_private_and_recovered_only_for_verified_account(sync, c
     assert store.load(key) is None
 
 
-def test_auth_error_rechecks_login_and_clears_old_identity(sync, agy_stub, tmp_path):
+def test_auth_error_rechecks_login_and_clears_old_identity(sync, agy_stub, tmp_path, clock):
     sync.refresh()
     agy_stub.fetch_usage.side_effect = SessionExpiredError("expired")
     agy_stub.check_login_status.return_value = LoginStatus("not_logged_in")
-    snapshot = sync.refresh(force=True)
+    clock.advance(30)
+    snapshot = sync.refresh()
     assert snapshot.state == PageState.REAUTH_REQUIRED and not snapshot.groups
     assert agy_stub.check_login_status.call_count == 2
     assert not (tmp_path / "latest_antigravity.json").exists()
@@ -326,11 +328,55 @@ def test_snapshot_reads_and_swr_do_not_wait_for_disk(sync, monkeypatch):
     wait_for(lambda: not sync.get_snapshot().syncing)
 
 
+@pytest.mark.parametrize("action", ["disable", "relogin"])
+def test_fsync_allows_cache_reads_and_discards_invalidated_snapshot(
+    sync, agy_stub, clock, tmp_path, monkeypatch, caplog, action,
+):
+    from app.services import local_json_store
+
+    sync.refresh()
+    path = tmp_path / "latest_antigravity.json"
+    assert path.exists()
+    clock.advance(30)
+    entered, release = threading.Event(), threading.Event()
+    original = local_json_store.os.fsync
+
+    def slow_fsync(fd):
+        # 只暂停快照写盘，禁用时的偏好设置仍可正常保存。
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(3)
+        return original(fd)
+
+    monkeypatch.setattr(local_json_store.os, "fsync", slow_fsync)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert sync.trigger_refresh()["status"] == "started"
+            assert entered.wait(1)
+            cached = pool.submit(sync.get_snapshot, trigger_swr=True).result(0.5)
+            assert cached.syncing and cached.groups and cached.state == PageState.READY
+            if action == "disable":
+                assert sync.update_preferences(enabled=False).availability == "disabled"
+            else:
+                agy_stub.start_login.return_value = True
+                assert sync.trigger_login()
+            pool.submit(sync._store.clear).result(0.5)
+            assert not path.exists() and list(tmp_path.glob("*.tmp"))
+        finally:
+            release.set()
+    wait_for(lambda: sync._job is None)
+    assert not path.exists() and not list(tmp_path.glob("*.tmp"))
+    assert sync._attempt_status == cached.attempt_status
+    assert sync.get_snapshot().attempt_status is None
+    assert "antigravity_snapshot_persist_failed" not in caplog.text
+
+
 def test_failed_auth_probe_must_retry_identity_before_using_another_accounts_quota(sync, agy_stub, clock):
     initial = sync.refresh()
     agy_stub.fetch_usage.side_effect = SessionExpiredError("expired")
     agy_stub.check_login_status.side_effect = ConnectorTimeoutError("timeout")
-    stale = sync.refresh(force=True)
+    clock.advance(30)
+    stale = sync.refresh()
     assert stale.groups == initial.groups and stale.state == PageState.STALE
     agy_stub.check_login_status.side_effect = None
     agy_stub.check_login_status.return_value = LoginStatus("not_logged_in")
@@ -371,12 +417,12 @@ def test_external_account_switch_rebinds_and_isolates_cache_before_usage_commit(
     assert saved["account_masked_email"] == "othe****@example.test"
 
 
-def test_manual_mode_blocks_swr_and_periodic_swr_obeys_refresh_mode(sync, agy_stub, clock):
+def test_manual_mode_blocks_swr_and_swr_is_independent_of_periodic_due(sync, agy_stub, clock):
     sync.refresh()
     sync.update_preferences(refresh_mode="15m")
-    clock.advance(180)
+    clock.advance(119)
     assert not sync.maybe_trigger_swr()
-    clock.advance(860)
+    clock.advance(1)
     assert sync.maybe_trigger_swr()
     wait_for(lambda: not sync.get_snapshot().syncing)
     assert agy_stub.fetch_usage.call_count == 2
@@ -404,7 +450,8 @@ def test_post_login_probe_timeout_recovers_out_of_logging_in_state(sync, agy_stu
 
     agy_stub.check_version.side_effect = None
     agy_stub.check_login_status.return_value = logged_in
-    recovered = sync.refresh(force=True)
+    clock.advance(30)
+    recovered = sync.refresh()
     assert recovered.availability == "available"
     assert recovered.state == PageState.READY
 
@@ -448,3 +495,40 @@ def test_all_null_remaining_pct_payload_is_rejected_and_preserves_previous_cache
     rejected = sync.refresh()
     assert rejected.state == PageState.STALE
     assert rejected.groups == good.groups
+
+
+@pytest.mark.parametrize("code", ["429", "403"])
+def test_async_risk_limits_pause_and_explicit_recovery(sync, clock, agy_stub, code):
+    agy_stub.fetch_usage.side_effect = ConnectorRateLimitedError(code)
+    for count, seconds in enumerate((300, 900, 1800, None), 1):
+        result = sync.trigger_refresh()
+        assert result["status"] == "started"
+        wait_for(lambda: not sync.get_snapshot().syncing)
+        snapshot = sync.get_snapshot()
+        assert snapshot.attempt_id == result["attempt_id"] and snapshot.attempt_status == "failed"
+        if seconds:
+            assert sync.trigger_refresh() == {"status": "backoff", "attempt_id": None, "retry_after_seconds": seconds}
+            clock.advance(seconds - 1)
+        else:
+            clock.advance(29)
+        assert not sync.maybe_trigger_swr()
+        sync.refresh(force=True)
+        assert agy_stub.check_login_status.call_count == agy_stub.fetch_usage.call_count == count
+        clock.advance(1)
+    assert not sync.maybe_trigger_swr()
+    agy_stub.fetch_usage.side_effect = None
+    assert sync.trigger_refresh()["status"] == "started"
+    wait_for(lambda: not sync.get_snapshot().syncing)
+    assert sync.get_snapshot().attempt_status == "success"
+    assert agy_stub.fetch_usage.call_count == 5
+
+
+def test_reenable_cannot_bypass_verified_accounts_backoff(sync, agy_stub):
+    agy_stub.fetch_usage.side_effect = ConnectorRateLimitedError("403")
+    sync.refresh()
+    sync.update_preferences(enabled=False)
+    sync.update_preferences(enabled=True)
+    wait_for(lambda: not sync.get_snapshot().syncing)
+    assert agy_stub.check_login_status.call_count == 2
+    agy_stub.fetch_usage.assert_called_once()
+    assert sync.trigger_refresh()["status"] == "backoff"

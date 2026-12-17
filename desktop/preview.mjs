@@ -3,8 +3,29 @@ export function createPreview(scenario) {
   let signedIn = scenario !== 'logged-out', failed = scenario === 'error';
   let agyEnabled = scenario !== 'codex-only', agyRefreshMode = '10m';
   const now = Date.now();
+  let serial = 0;
+  const attempts = {};
+  function refresh(name, enabled, time, duration, cooldown) {
+    if (!enabled) return { status: 'disabled', attempt_id: null, retry_after_seconds: 0 };
+    const current = attempts[name];
+    if (current && time < current.finish) {
+      return { status: 'joined', attempt_id: current.id, retry_after_seconds: 0 };
+    }
+    if (current && time < current.retry) {
+      return { status: 'cooldown', attempt_id: null, retry_after_seconds: Math.ceil((current.retry - time) / 1000) };
+    }
+    const id = name + ++serial;
+    attempts[name] = { id, finish: time + duration, retry: time + cooldown };
+    return { status: 'started', attempt_id: id, retry_after_seconds: 0 };
+  }
+  function activity(name, time) {
+    const attempt = attempts[name];
+    if (!attempt) return { syncing: false };
+    const syncing = time < attempt.finish;
+    return { syncing, attempt_id: attempt.id, attempt_status: syncing ? 'running' : 'success' };
+  }
   const urls = { local: 'http://127.0.0.1:8787/dashboard', lan: 'http://192.168.1.20:8787/dashboard', fixed: 'http://token-bi-demo.local:8787/dashboard' };
-  function status() {
+  function status(time = Date.now()) {
     const account = signedIn ? { masked_email: 'demo****@example.com', status: 'active', account_id: 'preview' } : null;
     const codexMetrics = signedIn ? [
       { metric_type: 'session', key: 'codex:codex:session', group_id: 'codex', label: '5h 额度', remaining_pct: scenario === 'critical' ? 9 : 93, reset_at: new Date(now + 7860000 + 59000).toISOString() },
@@ -35,7 +56,7 @@ export function createPreview(scenario) {
         metrics: codexMetrics,
         providers: {
           codex: {
-            provider_id: 'codex', label: 'Codex', enabled: signedIn, availability: signedIn ? 'available' : 'disabled',
+            ...activity('codex', time), provider_id: 'codex', label: 'Codex', enabled: signedIn, availability: signedIn ? 'available' : 'disabled',
             state: signedIn ? (failed ? 'stale' : 'ready') : 'empty', account_label: account?.masked_email || null,
             summary: { source_type: 'oauth', last_success_at: new Date(now - (failed ? 720000 : 0)).toISOString() },
             groups: codexMetrics.length ? [{ group_id: 'codex', label: 'Codex', metrics: codexMetrics }] : [],
@@ -44,7 +65,7 @@ export function createPreview(scenario) {
           antigravity: {
             provider_id: 'antigravity', label: 'Antigravity', enabled: agyEnabled,
             availability: agyEnabled ? 'available' : 'disabled', state: agyEnabled ? 'ready' : 'empty',
-            syncing: false, account_label: agyEnabled ? 'demo****@example.com' : null, cli_version: '1.5.30',
+            ...activity('antigravity', time), account_label: agyEnabled ? 'demo****@example.com' : null, cli_version: '1.5.30',
             refresh_mode: agyRefreshMode,
             summary: { source_type: 'cli', last_success_at: new Date(now - 60000).toISOString() },
             groups: agyGroups,
@@ -60,12 +81,24 @@ export function createPreview(scenario) {
       if (command === 'panel_hide' || command === 'panel_quit') return;
       if (command !== 'panel_action') throw new Error('Unknown preview command');
       const action = args.action;
-      if (action === 'status' || action === 'details') return status();
-      if (action === 'logout') signedIn = false;
+      if (['status', 'status_swr', 'details'].includes(action)) return status();
+      if (action === 'logout') {
+        signedIn = false;
+        delete attempts.codex;
+      }
       if (action === 'login') signedIn = true;
-      if (action === 'refresh') failed = false;
+      if (action === 'refresh') {
+        const time = Date.now();
+        const refresh_requests = {
+          codex: refresh('codex', signedIn, time, 800, 5000),
+          antigravity: refresh('antigravity', agyEnabled, time, 2400, 30000),
+        };
+        if (refresh_requests.codex.status === 'started') failed = false;
+        return { ok: true, async_mode: true, refresh_requests, dashboard: status(time).dashboard };
+      }
       if (action === 'antigravity_settings') {
         if (typeof args.payload?.enabled === 'boolean') agyEnabled = args.payload.enabled;
+        if (!agyEnabled) delete attempts.antigravity;
         if (args.payload?.refresh_mode) agyRefreshMode = args.payload.refresh_mode;
       }
       if (action.startsWith('qr_')) {

@@ -101,6 +101,19 @@ def _write_active_account_with_windows(app, account_id: str, email: str, windows
     app.state.container.usage_sync_coordinator.refresh(account_id)
 
 
+def test_uncached_sync_template_waits_for_identity_and_keeps_reauth_guidance(app, monkeypatch):
+    container = app.state.container
+    snapshot = container.get_aggregated_dashboard()
+    snapshot.providers["codex"].syncing = True
+    monkeypatch.setattr(container, "get_aggregated_dashboard", lambda **kwargs: snapshot)
+    client = TestClient(app)
+    html = client.get("/dashboard").text
+    assert "等待同步 Codex 额度" in html
+    assert "未登录" not in html and "未连接" not in html
+    snapshot.state = PageState.REAUTH_REQUIRED
+    assert "请在 Mac 端登录" in client.get("/dashboard").text
+
+
 def test_dashboard_directly_displays_masked_account_without_switcher(app) -> None:
     _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 86, 72)
 
@@ -309,5 +322,6 @@ def test_dashboard_js_updates_visible_source_and_state_dot() -> None:
     assert 'document.querySelector("[data-last-sync]")' in js
     assert "function setSyncing(next)" in js
     assert "function showToast(message, danger)" in js
-    assert "function renderProviders(payload)" in js
+    assert "function renderProviders(payload" in js
+    assert "codexSyncing" in js
     assert "data-metric-key" in js

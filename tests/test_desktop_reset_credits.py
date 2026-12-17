@@ -54,7 +54,7 @@ def test_expiry_updates_locally_and_logout_hides_credits(panel):
     panel.clock.run_for(2100)
     assert panel.locator("#reset-credits-times > span").all_text_contents() == ["到期时间暂未同步"]
     assert panel.locator("#reset-credits-empty").is_hidden()
-    assert panel.evaluate("calls.filter(c=>c[1]==='status').length") == 1
+    assert panel.evaluate("calls.filter(c=>['status','status_swr'].includes(c[1])).length") == 1
     panel.locator('[data-action="logout"]').click()
     panel.locator("#confirm-button").click()
     assert panel.locator("#reset-credits").is_hidden()
@@ -66,6 +66,7 @@ def test_zero_and_unsupported_are_distinct(panel):
     assert panel.locator("#reset-credits-empty").is_visible()
     assert panel.locator("#reset-credits-empty").inner_text() == "暂无可用重置"
     assert panel.locator("#reset-expirations").is_hidden()
+    panel.clock.run_for(400)  # separate foreground event after the initial show
     panel.evaluate("window.payload.dashboard.reset_credits=null;window.dispatchEvent(new Event('focus'))")
     panel.locator("#reset-credits").wait_for(state="hidden")
 
@@ -99,7 +100,7 @@ def test_unchanged_poll_preserves_nodes_and_updates_when_data_changes(panel):
     panel.clock.run_for(30000)
     assert panel.evaluate("window.card===document.querySelector('.metric')")
     assert panel.evaluate("window.expiry===document.querySelector('#reset-credits-times > span')")
-    assert panel.evaluate("calls.filter(c=>c[1]==='status').length") >= 2
+    assert panel.evaluate("calls.filter(c=>['status','status_swr'].includes(c[1])).length") >= 2
     panel.evaluate("window.payload.dashboard.metrics[0].remaining_pct=51")
     panel.clock.run_for(16000)
     assert panel.locator(".metric-number").inner_text() == "51"
@@ -126,6 +127,7 @@ def test_stale_reset_details_are_distinguished_and_refresh_is_honest(panel):
         panel.screenshot(path=str(output / f"reset-stale-{panel.context.browser.browser_type.name}.png"))
     panel.locator('[data-action="refresh"]').click()
     assert panel.locator("#feedback").inner_text() == "额度已同步，存储重置明细待同步"
+    panel.clock.run_for(400)  # separate foreground event after the initial show
     panel.evaluate("window.payload.dashboard.reset_credits.details_stale=false;window.dispatchEvent(new Event('focus'))")
     panel.locator("#reset-credits-stale").wait_for(state="hidden")
     if os.getenv("TOKEN_BI_RESET_QA") == "1":

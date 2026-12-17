@@ -75,11 +75,13 @@ class ServiceContainer:
         agy = self.antigravity_sync_coordinator
         if viewer in {"panel", "dashboard"}:
             agy.record_viewer_activity(viewer)
-        payload = self.usage_sync_coordinator.get_dashboard(account_id=account_id)
-        enabled = self.account_service.access_state()[0]
+            self.usage_sync_coordinator.record_viewer_activity(viewer)
+        if trigger_swr:
+            self.usage_sync_coordinator.maybe_trigger_swr(account_id)
+        payload, activity = self.usage_sync_coordinator.read_snapshot(account_id)
+        enabled = activity["enabled"]
         codex = ProviderSnapshot(
-            provider_id="codex", label="Codex", enabled=enabled,
-            syncing=enabled and self.usage_sync_coordinator.syncing,
+            provider_id="codex", label="Codex", **activity,
             availability="available" if enabled else "disabled",
             state=payload.state, message=payload.message, summary=payload.summary,
             account_label=payload.account.masked_email if payload.account else None,

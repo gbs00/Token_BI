@@ -14,6 +14,7 @@
     })();
   </script>
   <link rel="stylesheet" href="./panel.css">
+  <script src="./refresh.js"></script>
   <script type="module" src="./panel.mjs"></script>
 </head>
 <body>
@@ -43,6 +44,7 @@
               <span class="provider-tag" id="account" hidden><strong id="email"></strong></span>
             </div>
             <div class="provider-meta-right">
+              <span class="status-pill syncing" id="codex-badge" hidden>更新中…</span>
               <button class="mini-text-btn" data-action="logout" id="codex-auth-btn">退出账号</button>
             </div>
           </div>

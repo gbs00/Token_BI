@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 
 from app.models.usage_snapshot import DashboardSummary, PageState, ProviderSnapshot, QuotaGroup
-from app.services.local_json_store import write_private_json
+from app.services.local_json_store import staged_private_json
 from app.services.usage_connectors import mask_identity
 
 
@@ -42,18 +44,20 @@ class AntigravitySnapshotStore:
             except (ValueError, TypeError, KeyError, OSError):
                 return None
 
-    def save(self, snapshot: ProviderSnapshot, identity_key: str) -> None:
+    def save(self, snapshot: ProviderSnapshot, identity_key: str, guard=nullcontext) -> None:
         if not identity_key or snapshot.state != PageState.READY or not snapshot.groups:
             raise ValueError("Only successful Antigravity snapshots can be persisted.")
-        with self._lock:
-            write_private_json(self.snapshot_path, {
-                "version": self.VERSION,
-                "account_masked_email": mask_identity(snapshot.account_label or ""),
-                "account_identity_key": identity_key,
-                "cli_version": snapshot.cli_version,
-                "summary": snapshot.summary.model_dump(mode="json"),
-                "groups": [group.model_dump(mode="json") for group in snapshot.groups],
-            })
+        stored = {
+            "version": self.VERSION,
+            "account_masked_email": mask_identity(snapshot.account_label or ""),
+            "account_identity_key": identity_key,
+            "cli_version": snapshot.cli_version,
+            "summary": snapshot.summary.model_dump(mode="json"),
+            "groups": [group.model_dump(mode="json") for group in snapshot.groups],
+        }
+        with staged_private_json(self.snapshot_path, stored) as temporary:
+            with guard(), self._lock:
+                os.replace(temporary, self.snapshot_path)
 
     def clear(self) -> None:
         with self._lock:

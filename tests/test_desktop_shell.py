@@ -23,6 +23,9 @@ def panel(request):
         def serve(route):
             urlpath = urlsplit(route.request.url).path
             previews = ROOT.parent / "docs/design-previews"
+            if urlpath == "/refresh.js":
+                route.fulfill(body=(ROOT.parent / "app/static/js/refresh.js").read_bytes(), content_type="text/javascript")
+                return
             if urlpath in {"/comparison.html", "/design-reference.png"}:
                 path = previews / ("menubar-comparison.html" if urlpath.endswith("html") else "menubar-choice-1.png")
                 route.fulfill(body=path.read_bytes(), content_type="text/html" if urlpath.endswith("html") else "image/png")
@@ -45,7 +48,7 @@ def panel(request):
             if(command==='update_action') {
               window.updateState={...window.updateState,phase:{check:'checking',download:'downloading',install:'installing'}[args.action]};
             }
-            if(command==='panel_action' && ['status','details'].includes(args.action)) return window.payload;
+            if(command==='panel_action' && ['status','status_swr','details'].includes(args.action)) return window.payload;
             if(command==='panel_action' && args.action==='refresh') return {ok:false,message:'网络超时'};
             if(command==='panel_action' && args.action?.startsWith('qr_')) return window.qrPayloads[args.action.slice(3)];
             if(command==='panel_action' && args.action==='logout') window.payload={healthy:true,access_enabled:false};
@@ -74,13 +77,35 @@ def test_failed_refresh_keeps_quota_and_never_claims_success(panel):
     assert panel.locator(".metric").count() == 1
 
 
+@pytest.mark.parametrize("report,expected", [
+    ({"results": [{"state": "ready", "ok": False}]}, "同步失败"),
+    ({"results": [{"state": "ready", "ok": True, "cached": True}]}, "缓存"),
+    ({"refresh_results": {"codex": {"ok": False}}}, "同步失败"),
+    ({"results": [{"state": "stale"}, {"provider_id": "antigravity", "ok": True}]}, "Antigravity 已更新"),
+    ({"results": [{"state": "ready"}]}, "额度已同步"),
+])
+def test_legacy_panel_refresh_uses_report_instead_of_ready_snapshot(panel, report, expected):
+    panel.add_init_script("""
+      const original = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = (cmd,args) => args?.action === 'refresh'
+        ? Promise.resolve({ok:true, message:'额度已同步', ...%s}) : original(cmd,args);
+    """ % json.dumps(report))
+    panel.goto("http://tokenbi.test/index.html")
+    panel.locator('[data-action="refresh"]').click()
+    feedback = panel.locator("#feedback").inner_text()
+    assert expected in feedback
+    if expected != "额度已同步":
+        assert "额度已同步" not in feedback
+    assert panel.locator(".metric-number").inner_text() == "99"
+
+
 def test_home_reads_light_status_and_diagnostics_fetches_details_on_demand(panel):
     panel.add_init_script("""
       const invoke = window.__TAURI__.core.invoke;
       window.payload.log_tail = 'diagnostic log fixture';
       window.__TAURI__.core.invoke = async (command, args = {}) => {
         const result = await invoke(command, args);
-        if (command === 'panel_action' && args.action === 'status') {
+        if (command === 'panel_action' && ['status','status_swr'].includes(args.action)) {
           const {urls, log_tail, ...light} = result; return light;
         }
         return result;
@@ -96,6 +121,23 @@ def test_home_reads_light_status_and_diagnostics_fetches_details_on_demand(panel
 
     assert panel.evaluate("calls.filter(c => c[1] === 'details').length") == 1
     assert panel.locator("#diag-health").inner_text() == "运行中"
+
+
+def test_uncached_sync_waits_for_identity_until_explicit_reauth(panel):
+    panel.clock.install()
+    panel.add_init_script("""
+      payload.dashboard = {state:'empty', account:null, metrics:[], providers:{codex:{syncing:true}}};
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    assert panel.locator("#empty-title").inner_text() == "等待额度数据"
+    assert panel.locator("#empty-copy").inner_text() == "等待同步 Codex 额度"
+    assert panel.locator("#login").is_hidden()
+    assert panel.locator("#codex-auth-btn").is_hidden()
+    panel.evaluate("payload.dashboard.state = 'reauth_required'")
+    panel.clock.run_for(1100)
+    assert panel.locator("#login").is_visible()
+    assert panel.locator("#codex-auth-btn").is_visible()
+    assert panel.locator('[data-action="retry"]').inner_text() == "查看登录页"
 
 
 def test_corrupt_account_recovery_shows_login_without_old_metrics(panel):
@@ -151,10 +193,10 @@ def test_hidden_panel_does_not_poll_backend_or_stop_service(panel):
     panel.clock.install()
     panel.goto("http://tokenbi.test/index.html")
     panel.clock.run_for(20000)
-    assert panel.evaluate("calls.filter(c=>c[1]==='status').length") == 0
+    assert panel.evaluate("calls.filter(c=>['status','status_swr'].includes(c[1])).length") == 0
     panel.evaluate("window.visible=true")
     panel.clock.run_for(2000)
-    assert panel.evaluate("calls.filter(c=>c[1]==='status').length") == 1
+    assert panel.evaluate("calls.filter(c=>['status','status_swr'].includes(c[1])).length") == 1
     panel.keyboard.press("Escape")
     assert panel.evaluate("calls.some(c=>c[0]==='panel_hide')")
     assert not panel.evaluate("calls.some(c=>c[0]==='panel_quit' || c[1]==='stop')")
@@ -452,3 +494,68 @@ def test_disabled_antigravity_disables_redetect_button(panel):
     panel.goto("http://tokenbi.test/index.html")
     panel.locator("#settings-button").click()
     assert panel.locator("#settings-agy-redetect").is_disabled()
+
+
+def test_open_signals_coalesce_and_queue_swr_behind_read(panel):
+    panel.clock.install()
+    panel.add_init_script("""
+      window.__TAURI__.event = {listen: function(name, cb) { if (name === 'panel-shown') window.shown = cb; }};
+      const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd,args) => {
+        const response = await invoke(cmd,args);
+        if (args?.action === 'status') await new Promise(resolve => window.release = resolve);
+        return response;
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.clock.run_for(16000)
+    assert panel.evaluate("typeof release === 'function'"), panel.evaluate("calls")
+    panel.evaluate("""() => {
+      shown(); window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    assert panel.evaluate("calls.filter(c => c[1] === 'status_swr').length") == 1
+    panel.evaluate("release()")
+    assert panel.evaluate("calls.filter(c => c[1] === 'status_swr').length") == 2
+    assert panel.evaluate("calls.filter(c => c[1] === 'status').length") == 1
+
+
+def test_async_refresh_ignores_cached_ready_and_does_not_lock_panel(panel):
+    panel.clock.install()
+    panel.add_init_script("""
+      const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd, args) => {
+        if (args?.action !== 'refresh') return invoke(cmd, args);
+        payload.dashboard.providers = { codex: { syncing:true, attempt_id:'c', attempt_status:'running', state:'ready' } };
+        return { ok:true, async_mode:true, dashboard:payload.dashboard,
+          refresh_requests: { codex:{status:'started',attempt_id:'c'}, antigravity:{status:'disabled'} } };
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.locator('[data-action="refresh"]').click()
+    assert panel.locator('#feedback').inner_text() == "正在更新额度…"
+    assert panel.locator('#codex-badge').is_visible()
+    assert panel.locator('#codex-auth-btn').is_enabled()
+    panel.evaluate("Object.assign(payload.dashboard.providers.codex, {syncing:false, attempt_status:'failed'})")
+    panel.clock.run_for(1100)
+    assert "失败" in panel.locator('#feedback').inner_text()
+    assert panel.locator('#codex-badge').is_hidden()
+    assert panel.locator('.metric-number').inner_text() == "99"
+
+
+@pytest.mark.parametrize("source", ["codex", "antigravity", "login"])
+def test_fast_poll_without_cards_slows_then_returns_to_idle(panel, source):
+    panel.clock.install()
+    provider = ({"antigravity": {"availability": "logging_in"}} if source == "login"
+                else {source: {"syncing": True, "groups": []}})
+    panel.add_init_script(f"window.payload.dashboard={{state:'empty',metrics:[],providers:{json.dumps(provider)}}}")
+    panel.goto("http://tokenbi.test/index.html")
+    panel.clock.run_for(15100)
+    assert panel.evaluate("calls.filter(c => c[1] === 'status_swr').length") == 1
+    assert panel.evaluate("calls.filter(c => c[1] === 'status').length") == 15
+    panel.evaluate("payload.dashboard.providers={}")
+    panel.clock.run_for(1800)
+    assert panel.evaluate("calls.filter(c => c[1] === 'status').length") == 15
+    panel.clock.run_for(1000)
+    assert panel.evaluate("calls.filter(c => c[1] === 'status').length") == 16
+    panel.clock.run_for(14000)
+    assert panel.evaluate("calls.filter(c => c[1] === 'status').length") == 16

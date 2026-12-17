@@ -30,7 +30,7 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v=20261213-clam-multi" />
+    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v=20261217-swr" />
   </head>
   <body
     data-dashboard-account-id="{{ selected_account_id or '' }}"
@@ -44,6 +44,8 @@
       'dom_fallback': 'Web 页面兼容',
       'local_snapshot': '本地测试数据'
     } %}
+    {% set codex_syncing = dashboard.providers and dashboard.providers.get('codex') and dashboard.providers.codex.syncing %}
+    {% set waiting_for_codex = codex_syncing and dashboard.state not in ['reauth_required', 'source_changed'] %}
     {% set agy_provider = dashboard.providers.get('antigravity') if dashboard.providers else none %}
     {% set show_agy = agy_provider is not none and agy_provider.enabled and agy_provider.availability not in ['disabled', 'not_installed'] %}
     {% set has_codex = dashboard.metrics|length > 0 %}
@@ -57,7 +59,7 @@
             <div class="brand-mark" aria-hidden="true">TB</div>
             <div class="account-copy">
               <div class="account-name" data-account-name>
-                {{ dashboard.account.masked_email if dashboard.account else '未登录' }}
+                {{ dashboard.account.masked_email if dashboard.account else ('同步中' if waiting_for_codex else '未登录') }}
               </div>
               <div class="meta-label">Token BI</div>
             </div>
@@ -104,7 +106,7 @@
           <div class="message-banner" data-message-banner>{{ dashboard.message }}</div>
         {% endif %}
 
-        {% if has_codex or show_agy %}
+        {% if has_codex or codex_syncing or show_agy %}
           <section
             class="provider-grid{% if not show_agy %} single{% endif %}"
             data-provider-grid
@@ -119,9 +121,9 @@
                     </svg>
                   </span>
                   <h2 class="provider-name">Codex</h2>
-                  <span class="provider-tag" data-provider-tag="codex">{{ dashboard.account.masked_email if dashboard.account else '未连接' }}</span>
+                  <span class="provider-tag" data-provider-tag="codex">{{ dashboard.account.masked_email if dashboard.account else ('同步中' if waiting_for_codex else '未连接') }}</span>
                 </div>
-                <span class="provider-badge" data-provider-badge="codex" {% if dashboard.state != 'stale' %}hidden{% endif %}>上次记录</span>
+                <span class="provider-badge{% if codex_syncing %} syncing{% endif %}" data-provider-badge="codex" {% if not codex_syncing and dashboard.state != 'stale' %}hidden{% endif %}>{{ '更新中…' if codex_syncing else '上次记录' }}</span>
               </div>
               <div class="quota-group-card" data-provider-body="codex">
                 {% if has_codex %}
@@ -156,7 +158,7 @@
                   {% endif %}
                 {% else %}
                   <div class="provider-empty-inline">
-                    <span>未连接 Codex 账号，请在 Mac 端登录后查看额度。</span>
+                    <span>{{ '等待同步 Codex 额度' if waiting_for_codex else '未连接 Codex 账号，请在 Mac 端登录后查看额度。' }}</span>
                   </div>
                 {% endif %}
               </div>
@@ -173,7 +175,7 @@
                     <h2 class="provider-name">Antigravity</h2>
                     <span class="provider-tag" data-provider-tag="antigravity">{{ agy_provider.account_label or 'CLI' }}</span>
                   </div>
-                  <span class="provider-badge" data-provider-badge="antigravity" {% if not agy_provider.syncing and agy_provider.state != 'stale' %}hidden{% endif %}>
+                  <span class="provider-badge{% if agy_provider.syncing %} syncing{% endif %}" data-provider-badge="antigravity" {% if not agy_provider.syncing and agy_provider.state != 'stale' %}hidden{% endif %}>
                     {{ '更新中…' if agy_provider.syncing else ('上次记录' if agy_provider.state == 'stale' else '') }}
                   </span>
                 </div>
@@ -222,6 +224,7 @@
     </div>
 
     <div class="toast" data-toast role="status" aria-live="polite"></div>
-    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261213-clam-multi"></script>
+    <script src="{{ url_for('static', path='js/refresh.js') }}?v=20261217-swr"></script>
+    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261217-swr"></script>
   </body>
 </html>

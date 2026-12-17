@@ -40,7 +40,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/api/start":
             return self.respond({"ok": True})
-        if self.path == "/api/refresh-status":
+        if self.path == "/api/refresh-status?async_mode=1":
             return self.respond({"ok": False, "message": "预览同步失败：网络连接超时"})
         self.respond({"ok": False, "message": "隔离预览不执行真实账号或服务操作"})
 

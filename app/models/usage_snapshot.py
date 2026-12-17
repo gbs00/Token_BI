@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -70,6 +70,8 @@ class ProviderSnapshot(BaseModel):
     availability: str = "available"
     enabled: bool = True
     syncing: bool = False
+    attempt_id: Optional[str] = None
+    attempt_status: Optional[Literal["running", "success", "failed"]] = None
     message: Optional[str] = None
     account_label: Optional[str] = None
     cli_version: Optional[str] = None

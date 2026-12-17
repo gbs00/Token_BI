@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createPreview } from '../desktop/preview.mjs';
 import {
   visibleMetrics, providerMetrics, shortCodexLabel, tier, tone,
   resetRemaining, lastSuccess, viewModel, updateModel, storedResets, availabilityLabel,
@@ -153,7 +154,7 @@ test('antigravity fast-polls only while syncing or actively logging in without e
     const model = viewModel({
       dashboard: { providers: { antigravity: { provider_id: 'antigravity', enabled: true, ...state, groups: [] } } },
     });
-    assert.equal(model.antigravitySyncing, true);
+    assert.equal(model.antigravitySyncing || model.antigravityLoggingIn, true);
   }
   for (const state of [
     { syncing: false, availability: 'available', state: 'ready' },
@@ -167,4 +168,117 @@ test('antigravity fast-polls only while syncing or actively logging in without e
     assert.equal(model.antigravitySyncing, false);
   }
   assert.equal(availabilityLabel('probe_failed'), '检测超时，请重试');
+});
+
+import '../app/static/js/refresh.js';
+
+test('manual feedback follows only accepted attempts and latches independent outcomes', () => {
+  const tracker = globalThis.TokenBIRefresh.createTracker();
+  for (const [status, text] of [
+    ['cooldown', '刚刚已刷新，正在显示最近数据'],
+    ['backoff', '请求受限，稍后自动重试'],
+    ['joined', '正在同步，请稍候'],
+  ]) assert.equal(tracker.begin({ codex: { status, attempt_id: 'c' } }), text);
+
+  assert.equal(tracker.begin({
+    codex: { status: 'started', attempt_id: 'c' }, antigravity: { status: 'joined', attempt_id: 'a' },
+  }), '正在更新额度…');
+  const providers = {
+    codex: { state: 'ready', attempt_id: 'c', attempt_status: 'success' },
+    antigravity: { state: 'ready', syncing: true, attempt_id: 'a', attempt_status: 'running' },
+  };
+  assert.equal(tracker.settle({ providers }), null);
+  providers.codex = { attempt_id: 'newer', attempt_status: 'failed' };
+  providers.antigravity = { state: 'ready', attempt_id: 'a', attempt_status: 'failed' };
+  assert.match(tracker.settle({ providers }).message, /部分成功/);
+  assert.equal(tracker.settle({ providers }), null);
+  tracker.begin({ codex: { status: 'started', attempt_id: 'c' } });
+  providers.codex = { state: 'ready', attempt_id: 'different', attempt_status: 'success' };
+  assert.equal(tracker.settle({ providers }).danger, true);
+  tracker.begin({ antigravity: { status: 'disabled' }, codex: { status: 'started', attempt_id: 'c' } });
+  providers.codex.attempt_id = 'c';
+  const reset_credits = { available_count: 2, expires_at: [null, null] };
+  assert.equal(tracker.settle({ providers, reset_credits }).message, '额度已更新，存储重置明细待同步');
+});
+
+test('codex sync is independent of visible metrics', () => {
+  const model = viewModel({ dashboard: { providers: { codex: { syncing: true } } } });
+  assert.equal(model.codexSyncing, true);
+  assert.deepEqual(model.metrics, []);
+  assert.equal(model.antigravitySyncing, false);
+});
+
+test('legacy feedback counts only fresh outcomes from available providers', () => {
+  const { legacyFeedback } = globalThis.TokenBIRefresh;
+  const ready = { state: 'ready', metrics: [{ remaining_pct: 99 }] };
+  const credits = { available_count: 1, expires_at: [] };
+  const codex = { ok: true, cached: true };
+  const antigravity = { ok: false, availability: 'not_installed' };
+  const cached = legacyFeedback({ ...ready, refresh_results: { codex, antigravity } }, credits);
+  assert.deepEqual(cached, { message: 'Codex 使用最近缓存', danger: false });
+  const partial = legacyFeedback({ ...ready, results: [codex, { provider_id: 'antigravity', ok: true }] }, credits);
+  assert.match(partial.message, /部分成功.*Antigravity 已更新.*Codex 使用最近缓存/);
+  assert.doesNotMatch(partial.message, /明细待同步/);
+  const failed = legacyFeedback({ ...ready, refresh_results: { antigravity: { ok: false } } });
+  assert.equal(failed.danger, true);
+  assert.doesNotMatch(failed.message, /已同步|已更新/);
+  assert.match(legacyFeedback({ ...ready, cached: true }).message, /缓存/);
+});
+
+test('preview joins running attempts and enforces separate 5s and 30s cooldowns', async t => {
+  let time = 0;
+  t.mock.method(Date, 'now', () => time++);
+  const preview = createPreview();
+  const refresh = () => preview.invoke('panel_action', { action: 'refresh' });
+  const start = time;
+  const first = (await refresh()).refresh_requests;
+  for (const request of Object.values(first)) assert.equal(request.status, 'started');
+  const joined = (await refresh()).refresh_requests;
+  for (const name of ['codex', 'antigravity']) {
+    assert.equal(joined[name].status, 'joined');
+    assert.equal(joined[name].attempt_id, first[name].attempt_id);
+  }
+  time = start + 1000;
+  const mixed = await refresh();
+  assert.equal(mixed.dashboard.providers.codex.attempt_status, 'success');
+  assert.deepEqual(mixed.refresh_requests.codex, { status: 'cooldown', attempt_id: null, retry_after_seconds: 4 });
+  assert.equal(mixed.refresh_requests.antigravity.status, 'joined');
+  time = start + 5000;
+  const next = (await refresh()).refresh_requests;
+  assert.equal(next.codex.status, 'started');
+  assert.notEqual(next.codex.attempt_id, first.codex.attempt_id);
+  assert.deepEqual(next.antigravity, { status: 'cooldown', attempt_id: null, retry_after_seconds: 25 });
+  time = start + 29999;
+  assert.equal((await refresh()).refresh_requests.antigravity.retry_after_seconds, 1);
+  const last = (await refresh()).refresh_requests;
+  assert.equal(last.antigravity.status, 'started');
+  assert.notEqual(last.antigravity.attempt_id, first.antigravity.attempt_id);
+  assert.equal(last.codex.status, 'joined');
+});
+
+test('preview disables and invalidates only the disconnected provider', async t => {
+  t.mock.method(Date, 'now', () => 0);
+  const preview = createPreview('codex-only');
+  const invoke = (action, payload) => preview.invoke('panel_action', { action, payload });
+  const first = await invoke('refresh');
+  assert.equal(first.refresh_requests.antigravity.status, 'disabled');
+  assert.equal(first.dashboard.providers.antigravity.syncing, false);
+  await invoke('antigravity_settings', { enabled: true });
+  const both = await invoke('refresh');
+  assert.equal(both.refresh_requests.antigravity.status, 'started');
+  assert.equal(both.refresh_requests.codex.status, 'joined');
+  await invoke('logout');
+  const agyOnly = await invoke('refresh');
+  assert.equal(agyOnly.refresh_requests.codex.status, 'disabled');
+  assert.equal(agyOnly.dashboard.providers.codex.syncing, false);
+  assert.equal(agyOnly.refresh_requests.antigravity.attempt_id, both.refresh_requests.antigravity.attempt_id);
+  await invoke('antigravity_settings', { enabled: false });
+  assert.equal((await invoke('status')).dashboard.providers.antigravity.syncing, false);
+  await invoke('login');
+  await invoke('antigravity_settings', { enabled: true });
+  const resumed = (await invoke('refresh')).refresh_requests;
+  for (const name of ['codex', 'antigravity']) {
+    assert.equal(resumed[name].status, 'started');
+    assert.notEqual(resumed[name].attempt_id, both.refresh_requests[name].attempt_id);
+  }
 });
