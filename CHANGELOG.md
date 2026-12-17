@@ -2,6 +2,17 @@
 
 本文记录 Token BI 从需求探索到可运行 MVP 的关键版本变化。版本号用于产品与架构沟通，不强绑定发布包。
 
+## v1.3.0 - 双源秒出缓存、节流 SWR 与异步刷新
+
+日期：2026-12-17。[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.0)，沿用原 Updater 密钥提供 DMG、签名更新归档与版本清单，详见[更新说明](docs/RELEASE_NOTES_v1.3.0.md)与[发布验证](docs/releases/v1.3.0-verification.md)。
+
+- 拆分「开窗 / 回前台触发 SWR」与「常规 / 短轮询仅读本地缓存」路由；菜单栏窗口从隐藏变为可见时由 Rust 主动推送 `panel-shown` 事件（主窗口最小权限），保留 `focus`/`visibilitychange` 兜底与重复事件合并；隐藏态圆环图标维持纯本地缓存读取。
+- Codex 协调器接入活跃观看者双节奏（120 秒窗口内活跃周期 60 秒、静默 180 秒，不覆盖已有退避）与自适配 SWR（30 秒阈值 / 20 秒冷却，降级 WKWebView/DOM 时自动抬高至 120 秒）及 5 秒手动防连点。
+- Antigravity 协调器将后台定时周期（`5m / 10m / 15m / manual` 与 120 秒无人查看休眠）与开窗 SWR（120 秒阈值）解耦；手动刷新严格遵守 30 秒冷却与 `429/403` 分级退避，不再绕过风控保护。
+- 新增 `POST /api/v1/dashboard/refresh?async_mode=1` 异步刷新契约与控制端透传（默认同步行为与旧主服务回退 100% 兼容）；桌面端与副屏改用动态短轮询（约 1 秒，落定回 15 秒），快慢源独立渐进更新，补齐 Codex `更新中…` 状态胶囊与基于 `attempt_id` 的终态反馈。
+- Codex 与 Antigravity 快照落盘均升级为锁外 `fsync` + 锁内代次校验原子替换，消除读缓存等待磁盘写入及迟到旧任务回写风险。
+- 验证：本地 Python / JS（23 项） / Rust（29 项）与格式、Clippy、依赖检查全绿；完整签名构建、冻结服务（含 `refresh.js` 与 `async_mode=1`）、深度签名、DMG 校验及官方 Updater 1.2.9 → 1.3.0 隔离安装测试通过；App 39.20 MB、DMG 17.74 MB。
+
 ## v1.2.9 - Antigravity 额度接入与多源看板改版
 
 日期：2026-12-13。已于 22:24:29（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.2.9)并设为最新版，发布源码 `47a12be`。沿用原 Updater 密钥，全部 5 个公开附件的无认证下载与 SHA-256 校验通过，详见[发布回执](docs/releases/v1.2.9-release.md)。

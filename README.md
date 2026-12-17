@@ -1,10 +1,10 @@
 # Token BI 解决方案
 
-## 当前发布版本：1.2.9
+## 当前发布版本：1.3.0
 
-1.2.9 接入本机 Antigravity CLI（`agy`）官方多窗口额度（Gemini 与 Claude/GPT 的 5h/7d），并将菜单栏面板与局域网副屏 Web 看板升级为统一的紧凑多源布局。[更新说明](docs/RELEASE_NOTES_v1.2.9.md)、[发布验证](docs/releases/v1.2.9-verification.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
+1.3.0 升级为双源“秒出缓存 + 节流后台刷新（SWR）”与异步手动刷新架构：菜单栏开窗与副屏切回前台立即展示缓存并按源节流同步，Codex 与 Antigravity 独立渐进更新互不阻塞，同时加固锁外持久化代次保护与风控退避边界。[更新说明](docs/RELEASE_NOTES_v1.3.0.md)、[发布验证](docs/releases/v1.3.0-verification.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
 
-已于 2026-12-13 正式发布 [v1.2.9](https://github.com/gbs00/Token_BI/releases/tag/v1.2.9)，提供 DMG、原密钥签名更新归档及版本清单，并完成公开附件校验与远端 GitHub Checks 全量回归；[发布回执](docs/releases/v1.2.9-release.md)。
+已于 2026-12-17 正式发布 [v1.3.0](https://github.com/gbs00/Token_BI/releases/tag/v1.3.0)，提供 DMG、原密钥签名更新归档及版本清单，并完成公开附件校验与官方 Updater 1.2.9 → 1.3.0 隔离安装验证。
 
 Token BI 是面向 Codex / Antigravity 用户的菜单栏额度工具与闲置设备副屏看板。安装后点击 Mac 菜单栏图标查看账号、剩余额度与重置时间；局域网服务自动启动，扫码即可连接副屏。隐藏面板不停止同步，退出 App 才停止本实例启动的服务。
 
