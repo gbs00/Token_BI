@@ -388,10 +388,11 @@ footer button + button::before { content: ""; position: absolute; left: 0; heigh
 .software-update { background: var(--card); border: 1px solid var(--card-border); border-radius: 11px; padding: 12px; }
 .update-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 .update-heading h2 { font-size: 13px; font-weight: 600; }
-.update-heading > span { color: var(--secondary); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.update-heading > span { min-width: 0; overflow-wrap: anywhere; color: var(--secondary); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .update-status { display: flex; gap: 10px; align-items: flex-start; margin: 12px 0; min-height: 40px; }
 .update-symbol { width: 26px; height: 26px; border-radius: 6px; background: var(--surface-control); flex: 0 0 26px; display: grid; place-items: center; }
 .update-symbol img { width: 15px; height: 15px; filter: var(--icon-filter); }
+.update-status > div, #release-version { min-width: 0; overflow-wrap: anywhere; }
 .update-status h3 { font-size: 12.5px; line-height: 1.45; font-weight: 560; }
 .update-status p { font-size: 11.5px; line-height: 1.55; color: var(--secondary); margin-top: 2px; overflow-wrap: anywhere; }
 .update-symbol[data-tone="available"] { background: rgba(45, 95, 115, 0.16); }
@@ -399,7 +400,12 @@ footer button + button::before { content: ""; position: absolute; left: 0; heigh
 .update-symbol[data-tone="error"] { background: var(--notice-bg); }
 .release-heading { display: flex; justify-content: space-between; align-items: center; gap: 5px; font-size: 11.5px; color: var(--secondary); }
 #release-notes { border-top: 1px solid var(--line); padding-top: 8px; margin-bottom: 10px; }
-#notes-copy { font: inherit; font-size: 11.5px; line-height: 1.65; max-height: 92px; overflow: auto; margin: 6px 0 10px; }
+#notes-copy { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 11.5px; line-height: 1.65; max-height: 92px; overflow: auto; margin: 6px 0 10px; }
+.update-controls { display: flex; align-items: center; gap: 8px; }
+.update-controls .update-action { flex: 1; min-width: 0; }
+.update-action span { min-width: 0; overflow-wrap: anywhere; }
+.update-recheck { flex: none; font-size: 11.5px; color: var(--secondary); min-height: 28px; padding: 4px; }
+.update-notice { font-size: 11.5px; line-height: 1.55; overflow-wrap: anywhere; margin-bottom: 8px; }
 .update-action { min-height: 34px; font-size: 12.5px; padding: 6px 10px; border-radius: 7px; }
 .update-later { display: flex; margin: 8px auto 0; font-size: 11.5px; color: var(--secondary); min-height: 26px; padding: 4px 10px; }
 .download-progress { margin: 6px 0 12px; }

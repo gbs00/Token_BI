@@ -42,11 +42,13 @@ def panel(request):
             dashboard:{state:'ready', account:{status:'active',masked_email:'demo****@example.com'},
               metrics:[{metric_type:'weekly',label:'周额度',remaining_pct:99}],summary:{source_type:'oauth'}}};
           window.__TAURI__ = {core:{invoke:async (command,args={}) => {
-            window.calls.push([command,args.action]);
+            window.calls.push([command,args.action,args]);
             if(command==='panel_state') { const open_qr=window.openQR; window.openQR=false;
               return {phase:window.phase || 'ready',message:'启动失败测试',visible:window.visible,open_qr,update:window.updateState}; }
             if(command==='update_action') {
-              window.updateState={...window.updateState,phase:{check:'checking',download:'downloading',install:'installing'}[args.action]};
+              if (window.updateHandler) return window.updateHandler(args);
+              if (args.action === 'check_if_stale') return;
+              window.updateState={...window.updateState,phase:{check:'checking',download:'downloading',install:'installing',continue_download:'downloading',continue_install:'installing'}[args.action]};
             }
             if(command==='panel_action' && ['status','status_swr','details'].includes(args.action)) return window.payload;
             if(command==='panel_action' && args.action==='refresh') return {ok:false,message:'网络超时'};

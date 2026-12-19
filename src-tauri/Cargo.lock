@@ -4383,12 +4383,15 @@ dependencies = [
 name = "token-bi"
 version = "1.3.0"
 dependencies = [
+ "base64 0.22.1",
+ "minisign-verify",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-quartz-core",
  "reqwest",
  "rustls",
+ "semver",
  "serde_json",
  "sha2",
  "tauri",

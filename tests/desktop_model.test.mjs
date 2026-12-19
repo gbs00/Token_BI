@@ -88,6 +88,62 @@ test('pending update survives failed checks and indeterminate downloads', () => 
   assert.equal(updateModel().pending, false);
 });
 
+test('background checks and check errors preserve the pending version and primary action', () => {
+  for (const [phase, action] of [['available', 'download'], ['ready', 'install']]) {
+    const snapshot = {phase, available:true, package_ready:phase === 'ready', version:'1.3.0', revision:'12'};
+    const checking = updateModel({...snapshot, checking:true});
+    assert.equal(checking.action, action);
+    assert.equal(checking.revision, '12');
+    assert.equal(checking.disabled, false);
+    assert.equal(checking.recheck, true);
+    assert.equal(checking.checking, true);
+    assert.match(checking.title, /1\.3\.0/);
+    const failed = updateModel({...snapshot, error:'网络超时'});
+    assert.equal(failed.phase, phase);
+    assert.equal(failed.action, action);
+    assert.equal(failed.recheck, true);
+    assert.equal(failed.description, '网络超时');
+    assert.equal(failed.disabled, false);
+    assert.equal(failed.tone, 'error');
+    assert.equal(updateModel({...snapshot, phase:'check_error', error:'清单无效'}).action, action);
+  }
+  assert.equal(updateModel({phase:'install_error', available:true, package_ready:true}).action, 'install');
+  assert.equal(updateModel({phase:'check_error', available:false}).recheck, false);
+});
+
+test('offline choices display the exact version and only send the matching approval', () => {
+  for (const ready of [false, true]) {
+    const action = ready ? 'continue_install' : 'continue_download';
+    const state = {phase:ready ? 'install_error' : 'download_error', available:true,
+      package_ready:ready, version:'1.3.0', revision:'12',
+      error:'暂时无法确认最新版本，上次发现版本为 1.3.0。',
+      continue:{action, version:'1.3.0', token:'14'}};
+    const model = updateModel(state);
+    assert.equal(model.action, action);
+    assert.equal(model.label, ready ? '继续安装 1.3.0' : '继续下载 1.3.0');
+    assert.equal(model.approval, '14');
+    assert.equal(model.recheck, true);
+    const checking = updateModel({...state, checking:true});
+    assert.equal(checking.action, action);
+    assert.equal(checking.label, model.label);
+    assert.equal(checking.approval, '14');
+    assert.equal(checking.description, state.error);
+    assert.equal(checking.disabled, false);
+    assert.equal(checking.checking, true);
+    for (const invalid of [
+      {...state, phase:'latest', available:false, version:null},
+      {...state, version:'1.3.1'},
+      {...state, continue:{...state.continue, action:'check'}},
+      {...state, available:false},
+    ]) {
+      assert.equal(updateModel(invalid).approval, undefined);
+      assert.notEqual(updateModel(invalid).action, action);
+    }
+  }
+  assert.equal(updateModel({phase:'downloading', preparing:true}).progress, false);
+  assert.equal(updateModel({phase:'downloading'}).progress, true);
+});
+
 test('clam tone highlights critical <=10% and warn <=25% cleanly', () => {
   assert.deepEqual([0, 2, 10, 11, 25, 26, 61, 100].map(tone), [
     'critical', 'critical', 'critical', 'warn', 'warn', 'normal', 'normal', 'normal',

@@ -77,6 +77,7 @@ export function createPreview(scenario) {
   return {
     async invoke(command, args) {
       if (command === 'panel_state') return { phase: 'ready', visible: true, update: { phase: 'idle', current_version: '1.2.9' } };
+      if (command === 'update_action' && args.action === 'check_if_stale') return;
       if (command === 'update_action') throw new Error('预览模式不会连接真实更新服务。');
       if (command === 'panel_hide' || command === 'panel_quit') return;
       if (command !== 'panel_action') throw new Error('Unknown preview command');

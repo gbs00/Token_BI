@@ -11,6 +11,13 @@ use tauri_plugin_updater::UpdaterExt;
 #[test]
 #[ignore = "requires a signed package; run via scripts/release_local.sh"]
 fn signed_release_download_install_and_tamper_rejection() {
+    for (previous, separate_runtimes) in [("1.2.9", false), ("1.2.8", false), ("1.2.1", true)] {
+        eprintln!("Verifying upgrade from {previous} in a temporary app");
+        upgrade_from(previous, separate_runtimes);
+    }
+}
+
+fn upgrade_from(previous: &str, separate_runtimes: bool) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -78,12 +85,18 @@ fn signed_release_download_install_and_tamper_rejection() {
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
     std::fs::write(&exe, b"old version").unwrap();
     for name in ["token-bi-control", "token-bi-backend"] {
-        let old_runtime = app_path.join(format!("Contents/Resources/{name}-runtime"));
+        let resources = app_path.join("Contents/Resources");
+        let old_runtime = if separate_runtimes {
+            resources.join(format!("{name}-runtime"))
+        } else {
+            resources.join("token-bi-runtime")
+        };
         std::fs::create_dir_all(&old_runtime).unwrap();
         std::fs::write(old_runtime.join(name), b"old runtime").unwrap();
+        std::fs::write(old_runtime.join("old-runtime-marker"), b"stale").unwrap();
     }
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
-    context.package_info_mut().version = "1.2.9".parse().unwrap();
+    context.package_info_mut().version = previous.parse().unwrap();
     context
         .config_mut()
         .plugins
@@ -107,7 +120,7 @@ fn signed_release_download_install_and_tamper_rejection() {
             .check()
             .await
             .unwrap()
-            .expect("1.2.9 fixture must find a newer release");
+            .unwrap_or_else(|| panic!("{previous} fixture must find a newer release"));
         assert_eq!(update.version, config["version"].as_str().unwrap());
         let verified = update.download(|_, _| {}, || {}).await.unwrap();
         assert!(
@@ -125,6 +138,7 @@ fn signed_release_download_install_and_tamper_rejection() {
     assert!(std::fs::metadata(&exe).unwrap().len() > 1000);
     let canonical_app = app_path.canonicalize().unwrap();
     let runtime = app_path.join("Contents/Resources/token-bi-runtime");
+    assert!(!runtime.join("old-runtime-marker").exists());
     let alias = runtime.join("_internal/Python3");
     assert!(std::fs::symlink_metadata(&alias)
         .unwrap()

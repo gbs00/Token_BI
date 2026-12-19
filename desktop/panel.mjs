@@ -19,6 +19,7 @@ let pollRunning = false, pendingPoll = false, nextRead = 0, toastTimer, pollTime
 let reading = false, pendingRead = false, pendingSwr = false, posting = false;
 let lastShow = -Infinity, fastSince = null;
 let metricsKey, agyKey, resetsKey;
+let sendingUpdate = false, updateNotice = '', updateNoticeTimer;
 
 function feedback(message) {
   clearTimeout(toastTimer);
@@ -255,6 +256,11 @@ function updateButtons() {
   $('refresh-label').textContent = busy ? '处理中' : '刷新';
 }
 
+function clearUpdateNotice() {
+  clearTimeout(updateNoticeTimer);
+  updateNotice = '';
+}
+
 function renderUpdate() {
   const update = boot.update || {}, model = updateModel(update);
   $('update-dot').hidden = !model.pending;
@@ -265,16 +271,21 @@ function renderUpdate() {
     ? `上次检查：${new Date(update.checked_at * 1000).toLocaleString('zh-CN')}` : model.description;
   $('update-icon').src = `./assets/${model.icon}.svg`;
   $('update-symbol').dataset.tone = model.tone;
-  $('update-action').disabled = model.disabled;
+  $('update-action').disabled = model.disabled || sendingUpdate;
+  $('update-recheck').hidden = !model.recheck;
+  $('update-recheck').disabled = model.checking || sendingUpdate;
+  $('update-recheck').textContent = model.checking ? '正在检查…' : '重新检查';
+  $('update-notice').textContent = updateNotice;
+  $('update-notice').hidden = !updateNotice;
   $('update-action').querySelector('span').textContent = model.label;
   $('update-action').querySelector('img').src = `./assets/${model.icon}.svg`;
   $('release-notes').hidden = !model.pending;
   $('release-version').textContent = `${update.version || ''} 更新内容`;
   $('notes-copy').textContent = update.notes || '此版本未提供更新说明。';
-  $('download-progress').hidden = model.phase !== 'downloading';
+  $('download-progress').hidden = !model.progress;
   if (model.percent == null) $('progress').removeAttribute('value'); else $('progress').value = model.percent;
   $('progress-label').textContent = model.percent == null ? `已下载 ${((update.received || 0) / 1048576).toFixed(1)} MiB` : `已下载 ${model.percent}%`;
-  $('restart-note').hidden = model.phase !== 'ready';
+  $('restart-note').hidden = !model.ready || model.disabled;
   $('update-later').hidden = !model.pending || model.phase === 'installing';
   $('update-later').textContent = model.phase === 'downloading' ? '返回额度，后台下载' : '稍后再说';
 }
@@ -286,6 +297,11 @@ function navigate(next) {
   $('view-title').textContent = { qr: '连接副屏', settings: '设置', diagnostics: '诊断信息' }[view] || '';
   document.querySelector('.scroll-body').scrollTop = 0;
   if (view === 'qr') void updateQR();
+  if (view === 'settings') {
+    clearUpdateNotice();
+    renderUpdate();
+    void checkUpdateIfStale();
+  }
   if (boot.phase === 'ready') void readStatus();
 }
 
@@ -389,7 +405,13 @@ async function poll() {
   pollRunning = true;
   try {
     const wasVisible = boot.visible && boot.phase === 'ready';
+    const previousUpdate = boot.update;
     boot = await invoke('panel_state');
+    if (updateNotice && ((previousUpdate?.checking && !boot.update?.checking)
+      || previousUpdate?.phase !== boot.update?.phase
+      || previousUpdate?.revision !== boot.update?.revision
+      || previousUpdate?.checked_at !== boot.update?.checked_at
+      || previousUpdate?.error !== boot.update?.error)) clearUpdateNotice();
     renderUpdate();
     if (!boot.visible && $('confirm-dialog').open) $('confirm-dialog').close();
     if (!boot.visible || document.hidden) {
@@ -416,7 +438,13 @@ async function poll() {
   }
 }
 
+async function checkUpdateIfStale() {
+  try { await invoke('update_action', { action: 'check_if_stale' }); }
+  catch { /* Passive checks report results through panel_state. */ }
+}
+
 function shown() {
+  if (view === 'settings') void checkUpdateIfStale();
   if (Date.now() - lastShow < 350) return;
   lastShow = Date.now();
   pendingRead = pendingSwr = true;
@@ -557,10 +585,30 @@ $('toggle-notes').addEventListener('click', () => {
   $('toggle-notes').setAttribute('aria-expanded', String(!$('notes-copy').hidden));
 });
 $('update-later').addEventListener('click', () => navigate('home'));
-$('update-action').addEventListener('click', async () => {
-  $('update-action').disabled = true;
-  try { await invoke('update_action', { action: updateModel(boot.update).action }); await poll(); }
-  catch (error) { feedback(String(error.message || error)); renderUpdate(); }
+async function sendUpdate(action, model = {}) {
+  if (sendingUpdate) return;
+  sendingUpdate = true;
+  clearUpdateNotice();
+  renderUpdate();
+  let rejection;
+  try {
+    await invoke('update_action', { action, revision: model.revision, approval: model.approval });
+  } catch (error) {
+    rejection = String(error.message || error);
+  } finally {
+    await poll();
+    sendingUpdate = false;
+    if (rejection) {
+      updateNotice = rejection;
+      updateNoticeTimer = setTimeout(() => { clearUpdateNotice(); renderUpdate(); }, 9000);
+    }
+    renderUpdate();
+  }
+}
+$('update-recheck').addEventListener('click', () => void sendUpdate('check'));
+$('update-action').addEventListener('click', () => {
+  const model = updateModel(boot.update);
+  if (!model.disabled) void sendUpdate(model.action, model);
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !$('confirm-dialog').open) {

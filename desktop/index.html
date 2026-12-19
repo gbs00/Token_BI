@@ -152,7 +152,11 @@
           <div id="release-notes" hidden><div class="release-heading"><span id="release-version"></span><button class="text-button" id="toggle-notes" aria-expanded="false" aria-controls="notes-copy">展开</button></div><pre id="notes-copy" hidden></pre></div>
           <div class="download-progress" id="download-progress" hidden><progress id="progress" max="100" aria-label="更新下载进度"></progress><p id="progress-label"></p></div>
           <p class="restart-note" id="restart-note" hidden>重启时副屏会短暂断连，随后自动恢复。</p>
-          <button class="primary update-action" id="update-action"><img src="./assets/refresh-cw.svg" alt=""><span>检查更新</span></button>
+          <p class="update-notice" id="update-notice" role="status" hidden></p>
+          <div class="update-controls">
+            <button class="primary update-action" id="update-action"><img src="./assets/refresh-cw.svg" alt=""><span>检查更新</span></button>
+            <button class="text-button update-recheck" id="update-recheck" hidden>重新检查</button>
+          </div>
           <button class="text-button update-later" id="update-later" hidden>稍后再说</button>
         </div>
       </section>

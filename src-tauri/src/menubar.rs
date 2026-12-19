@@ -190,24 +190,25 @@ pub fn run() {
             tauri::RunEvent::ExitRequested {
                 code: None, api, ..
             } => api.prevent_exit(),
-            tauri::RunEvent::ExitRequested { code, api, .. }
-                if code != Some(tauri::RESTART_EXIT_CODE)
-                    && app.state::<updates::Updates>().installing() =>
-            {
-                api.prevent_exit()
-            }
-            tauri::RunEvent::ExitRequested { api, .. } => {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
+                let updates = app.state::<updates::Updates>();
+                if !updates.begin_exit(code == Some(tauri::RESTART_EXIT_CODE)) {
+                    api.prevent_exit();
+                    return;
+                }
                 let state = app.state::<DesktopState>();
                 if let Err(error) = stop_app_services_once(&state.child, &state.shutdown) {
                     api.prevent_exit();
                     state.shutdown.store(false, Ordering::SeqCst);
                     *state.bootstrap.lock().unwrap() = json!({"phase": "error", "message": error});
+                    updates.cancel_exit(app);
                     show_panel(app);
                 } else {
-                    app.state::<updates::Updates>().discard_package();
+                    updates.discard_package();
                 }
             }
             tauri::RunEvent::Exit => {
+                app.state::<updates::Updates>().discard_package();
                 let state = app.state::<DesktopState>();
                 if let Err(error) = stop_app_services_once(&state.child, &state.shutdown) {
                     eprintln!("Token BI shutdown: {error}");
@@ -399,7 +400,7 @@ async fn panel_action(
         return Err("正在安装更新，请稍候。".into());
     }
     if action == "retry_start" {
-        launch_services(&app);
+        app.state::<updates::Updates>().retry_services(&app)?;
         return Ok(json!({"ok": true}));
     }
     let (method, path) = action_route(&action)?;
@@ -444,7 +445,7 @@ fn panel_hide(window: WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 fn panel_quit(window: WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
     trusted_window(&window)?;
-    if app.state::<updates::Updates>().installing() {
+    if !app.state::<updates::Updates>().begin_exit(false) {
         return Err("正在安装更新，请等待自动重启。".into());
     }
     app.exit(0);

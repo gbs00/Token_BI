@@ -102,23 +102,35 @@ export function availabilityLabel(availability, cliVersion) {
 
 export function updateModel(update = {}) {
   const phase = update.phase || 'idle', version = update.version || '';
+  const ready = update.package_ready ?? phase === 'ready';
+  const retry = ready ? ['重启完成更新', 'install'] : ['重新下载', 'download'];
   const entries = {
-    idle: ['检查应用更新', '上次检查：尚未检查', '检查更新', 'check', 'refresh-cw'],
+    idle: ['检查应用更新', '尚未检查', '检查更新', 'check', 'refresh-cw'],
     checking: ['正在检查更新', '正在连接更新服务…', '正在检查…', 'check', 'refresh-cw'],
     latest: ['已是最新版本', '检查完成', '检查更新', 'check', 'check'],
     available: [`发现新版本 ${version}`, '可下载并在准备好后重启安装。', '立即更新', 'download', 'download'],
     downloading: [`正在下载 ${version}`, '下载期间可继续查看额度。', '下载中…', 'download', 'download'],
-    ready: ['更新已准备好', '安装包已通过签名校验。', '重启完成更新', 'install', 'arrow-up-to-line'],
-    installing: ['正在完成更新', '正在安装并重启 Token BI…', '正在更新…', 'install', 'refresh-cw'],
-    check_error: ['暂时无法检查更新', '', update.available ? '立即更新' : '重新检查', update.available ? 'download' : 'check', 'triangle-alert'],
-    download_error: ['下载未完成', '', '重新下载', 'download', 'triangle-alert'],
-    install_error: ['安装未完成', '', '重新下载', 'download', 'triangle-alert'],
+    ready: [`更新已准备好 ${version}`.trim(), '安装包已通过签名校验。', '重启完成更新', 'install', 'arrow-up-to-line'],
+    installing: ['正在完成更新', '正在确认版本并准备重启 Token BI…', '正在更新…', 'install', 'refresh-cw'],
+    check_error: ['暂时无法检查更新', '', ...(ready ? retry : update.available ? ['立即更新', 'download'] : ['重新检查', 'check']), 'triangle-alert'],
+    download_error: ['下载未完成', '', ...retry, 'triangle-alert'],
+    install_error: ['安装未完成', '', ...retry, 'triangle-alert'],
   };
   const [title, description, label, action, icon] = entries[phase] || entries.idle;
   const error = phase.endsWith('_error');
-  return { phase, title, description: update.error || description, label, action, icon,
-    disabled: ['checking', 'downloading', 'installing'].includes(phase),
-    pending: Boolean(update.available), tone: error ? 'error' : phase === 'ready' || phase === 'latest' ? 'success' : update.available ? 'available' : 'neutral',
+  const disabled = ['checking', 'downloading', 'installing'].includes(phase);
+  const checking = Boolean(update.checking) || phase === 'checking';
+  const approval = update.continue;
+  const canContinue = !disabled && update.available && approval?.token
+    && approval.version === version
+    && approval.action === (ready ? 'continue_install' : 'continue_download');
+  const recheck = !disabled && update.available && (phase === 'available' || phase === 'ready' || error);
+  return { phase, title, description: update.error || (update.preparing ? '正在确认最新版本…' : description),
+    label: canContinue ? `继续${ready ? '安装' : '下载'} ${version}` : label,
+    action: canContinue ? approval.action : action, approval: canContinue ? approval.token : undefined,
+    revision: update.revision, disabled, checking, recheck, ready,
+    progress: phase === 'downloading' && !update.preparing,
+    pending: Boolean(update.available), tone: update.error || error ? 'error' : phase === 'ready' || phase === 'latest' ? 'success' : update.available ? 'available' : 'neutral',
     percent: update.total > 0 ? Math.min(100, Math.floor((update.received || 0) / update.total * 100)) : null,
   };
 }
