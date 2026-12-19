@@ -1,10 +1,10 @@
 # Token BI 解决方案
 
-## 当前发布版本：1.3.0
+## 当前版本：1.3.1（本地已打包验证，最新已发布：1.3.0）
 
-1.3.0 升级为双源“秒出缓存 + 节流后台刷新（SWR）”与异步手动刷新架构：菜单栏开窗与副屏切回前台立即展示缓存并按源节流同步，Codex 与 Antigravity 独立渐进更新互不阻塞，同时加固锁外持久化代次保护与风控退避边界。[更新说明](docs/RELEASE_NOTES_v1.3.0.md)、[发布验证](docs/releases/v1.3.0-verification.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
+1.3.1 加固应用内更新全链路：为本地更新包建立版本/地址/签名与 SHA-256 强绑定及安装前复核、收紧下载源与签名阻断边界、支持离线一次性授权继续、增强退出并发取消保护与抗休眠/抗回拨检查调度，并优化设置页「重新检查」与紧凑布局排版。[更新说明](docs/RELEASE_NOTES_v1.3.1.md)、[发布验证](docs/releases/v1.3.1-verification.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
 
-已于 2026-12-17 正式发布 [v1.3.0](https://github.com/gbs00/Token_BI/releases/tag/v1.3.0)，提供 DMG、原密钥签名更新归档及版本清单，并完成公开附件校验与官方 Updater 1.2.9 → 1.3.0 隔离安装验证。
+1.3.1 签名 DMG、更新归档与版本清单已在本地完成构建校验及 `1.3.0 / 1.2.9 / 1.2.8 / 1.2.1 → 1.3.1` 官方 Updater 隔离安装测试（待确认后推送并发布）；当前线上正式版本仍为 2026-12-17 发布的 [v1.3.0](https://github.com/gbs00/Token_BI/releases/tag/v1.3.0)。
 
 Token BI 是面向 Codex / Antigravity 用户的菜单栏额度工具与闲置设备副屏看板。安装后点击 Mac 菜单栏图标查看账号、剩余额度与重置时间；局域网服务自动启动，扫码即可连接副屏。隐藏面板不停止同步，退出 App 才停止本实例启动的服务。
 

@@ -237,6 +237,7 @@ def test_dashboard_async_tracks_two_sources_without_replacing_unchanged_rows(pag
     page.goto("http://tokenbi.test/dashboard")
     page.evaluate("window.row=document.querySelector('[data-metric-card]')")
     page.locator("[data-refresh-link]").click()
+    page.wait_for_function("document.querySelector('[data-refresh-link]').getAttribute('aria-busy') === 'false'")
     assert "async_mode=1" in page.evaluate("postURL")
     assert page.locator("[data-refresh-link]").is_enabled()
     assert page.locator("[data-toast]").inner_text() == "正在更新额度…"
