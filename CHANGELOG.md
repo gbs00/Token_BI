@@ -4,7 +4,7 @@
 
 ## v1.3.1 - 应用内更新安全加固、抗休眠调度与恢复体验优化
 
-日期：2026-12-19。本地签名包已构建并完成全链路验证（待推送发布），沿用原 Updater 密钥提供 DMG、签名更新归档与版本清单，详见[更新说明](docs/RELEASE_NOTES_v1.3.1.md)与[发布验证](docs/releases/v1.3.1-verification.md)。
+日期：2026-12-19。已于 12:11:05（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.1)并设为最新版，发布源码 `b50869d`。沿用原 Updater 密钥，全部 5 个公开附件的无认证下载与 SHA-256 校验通过，详见[更新说明](docs/RELEASE_NOTES_v1.3.1.md)、[发布验证](docs/releases/v1.3.1-verification.md)与[发布回执](docs/releases/v1.3.1-release.md)。
 
 - 应用内更新器将本地临时更新包与版本、下载地址、签名及 SHA-256 强绑定；安装前复核远端候选与本地摘要，拒绝跨版本/跨修订转移确认并在变更时立即清理旧包。
 - 收紧下载地址白名单、重定向与 Minisign 签名格式校验；清单硬错误与签名失败阻断不可串联绕过，临时断网时须通过一次性授权 token 由用户显式选择继续下载或安装指定版本。
