@@ -1,10 +1,10 @@
 # Token BI 解决方案
 
-## 当前版本：1.3.3（本地已打包验证，准备发布；线上最新：1.3.2）
+## 当前发布版本：1.3.3
 
-1.3.3 修复设置页「Token BI 软件更新」卡片两处图标破损：补回 `updateModel()` 自 v1.3.1 遗漏的 `icon` 返回字段并拆分状态图标 `icon` 与按钮动作图标 `actionIcon`，在手动重新检查等忙碌态屏蔽残留历史错误图标与色调，同时补齐全部 10 种更新状态的单测与 Chromium / WebKit 图片真实加载回归断言。[更新说明](docs/RELEASE_NOTES_v1.3.3.md)、[发布验证](docs/releases/v1.3.3-verification.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
+1.3.3 修复设置页「Token BI 软件更新」卡片两处图标破损：补回 `updateModel()` 自 v1.3.1 遗漏的 `icon` 返回字段并拆分状态图标 `icon` 与按钮动作图标 `actionIcon`，在手动重新检查等忙碌态屏蔽残留历史错误图标与色调，同时补齐全部 10 种更新状态的单测与 Chromium / WebKit 图片真实加载回归断言。[更新说明](docs/RELEASE_NOTES_v1.3.3.md)、[发布验证](docs/releases/v1.3.3-verification.md)、[发布回执](docs/releases/v1.3.3-release.md)。原生 WKWebView 与共享 Python 运行库保留，[包体精简与安装验证](docs/releases/v1.2.6-shared-runtime.md)为 1.2.6 历史记录。
 
-1.3.3 签名 DMG、更新归档与版本清单已在本地完成构建校验及 `1.3.2 / 1.3.1 / 1.3.0 / 1.2.9 / 1.2.8 / 1.2.1 → 1.3.3` 官方 Updater 隔离安装测试。
+已于 2026-12-20 22:46:58（Asia/Shanghai）正式发布 [v1.3.3](https://github.com/gbs00/Token_BI/releases/tag/v1.3.3) 并设为最新版，提供 DMG、原密钥签名更新归档及版本清单，全部 5 个公开附件的无认证下载与 SHA-256 校验及官方 Updater 跨代（`1.3.2 / 1.3.1 / 1.3.0 / 1.2.9 / 1.2.8 / 1.2.1 → 1.3.3`）隔离安装验证通过。
 
 Token BI 是面向 Codex / Antigravity 用户的菜单栏额度工具与闲置设备副屏看板。安装后点击 Mac 菜单栏图标查看账号、剩余额度与重置时间；局域网服务自动启动，扫码即可连接副屏。隐藏面板不停止同步，退出 App 才停止本实例启动的服务。
 

@@ -4,7 +4,7 @@
 
 ## v1.3.3 - 修复设置页软件更新图标丢失并拆分状态/动作图标
 
-日期：2026-12-20。本地签名包已构建并完成全链路验证（准备推送发布），沿用原 Updater 密钥提供 DMG、签名更新归档与版本清单，详见[更新说明](docs/RELEASE_NOTES_v1.3.3.md)与[发布验证](docs/releases/v1.3.3-verification.md)。
+日期：2026-12-20。已于 22:46:58（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.3)并设为最新版，发布源码 `56ce8f3`。沿用原 Updater 密钥，全部 5 个公开附件的无认证下载与 SHA-256 校验通过，详见[更新说明](docs/RELEASE_NOTES_v1.3.3.md)、[发布验证](docs/releases/v1.3.3-verification.md)与[发布回执](docs/releases/v1.3.3-release.md)。
 
 - 修复 `desktop/model.mjs` 中 `updateModel()` 自 v1.3.1 遗漏 `icon` 返回字段导致的 `./assets/undefined.svg` 图标破损问题。
 - 拆分状态图标 `icon` 与主按钮动作图标 `actionIcon`（刷新 / 下载 / 安装按实际点击动作映射），并在 `checking` / `downloading` / `installing` 忙碌态屏蔽残留历史错误图标、错误色调与旧错误文案。
