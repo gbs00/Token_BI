@@ -12,6 +12,7 @@ use tauri_plugin_updater::UpdaterExt;
 #[ignore = "requires a signed package; run via scripts/release_local.sh"]
 fn signed_release_download_install_and_tamper_rejection() {
     for (previous, separate_runtimes) in [
+        ("1.3.2", false),
         ("1.3.1", false),
         ("1.3.0", false),
         ("1.2.9", false),

@@ -2,6 +2,15 @@
 
 本文记录 Token BI 从需求探索到可运行 MVP 的关键版本变化。版本号用于产品与架构沟通，不强绑定发布包。
 
+## v1.3.3 - 修复设置页软件更新图标丢失并拆分状态/动作图标
+
+日期：2026-12-20。本地签名包已构建并完成全链路验证（准备推送发布），沿用原 Updater 密钥提供 DMG、签名更新归档与版本清单，详见[更新说明](docs/RELEASE_NOTES_v1.3.3.md)与[发布验证](docs/releases/v1.3.3-verification.md)。
+
+- 修复 `desktop/model.mjs` 中 `updateModel()` 自 v1.3.1 遗漏 `icon` 返回字段导致的 `./assets/undefined.svg` 图标破损问题。
+- 拆分状态图标 `icon` 与主按钮动作图标 `actionIcon`（刷新 / 下载 / 安装按实际点击动作映射），并在 `checking` / `downloading` / `installing` 忙碌态屏蔽残留历史错误图标、错误色调与旧错误文案。
+- 在 `tests/desktop_model.test.mjs` 与 `tests/test_desktop_updates.py` 补齐全部 10 种更新状态、错误重试、离线继续及手动重检的图标路径与浏览器 `img.complete && img.naturalWidth > 0` 真实加载回归断言。
+- 验证：经 6.3 Astra 独立交叉核验签核通过；本地 Python（897 项，含 Chromium / WebKit / 原生 WKWebView）/ JS（27 项）/ Rust（44 项）与格式、Clippy、依赖检查全绿；完整签名构建、冻结服务、深度签名、DMG 校验及官方 Updater 跨代（`1.3.2 / 1.3.1 / 1.3.0 / 1.2.9 / 1.2.8 / 1.2.1 → 1.3.3`）隔离安装测试通过；App 39.25 MB、DMG 17.76 MB。
+
 ## v1.3.2 - Antigravity 冷启动历史缓存预览、账号隐私隔离与风控加固
 
 日期：2026-12-20。已于 19:13:28（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.2)并设为最新版，发布源码 `12432b0`。沿用原 Updater 密钥，全部 5 个公开附件的无认证下载与 SHA-256 校验通过，详见[更新说明](docs/RELEASE_NOTES_v1.3.2.md)、[发布验证](docs/releases/v1.3.2-verification.md)与[发布回执](docs/releases/v1.3.2-release.md)。
