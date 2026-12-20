@@ -56,16 +56,40 @@ def test_updates_keep_badge_when_hidden_and_require_explicit_install(panel):
     assert panel.evaluate("calls.filter(c=>c[0]==='update_action' && c[1]==='install').length") == 1
 
 
+def assert_loaded_update_icons(page, expected_status_icon, expected_action_icon):
+    for selector, expected in (
+        ("#update-icon", expected_status_icon),
+        ("#update-action img", expected_action_icon),
+    ):
+        page.wait_for_function(
+            "([sel, name]) => { const img = document.querySelector(sel); return Boolean(img && img.getAttribute('src') === `./assets/${name}.svg` && img.complete && img.naturalWidth > 0); }",
+            arg=[selector, expected],
+        )
+
+
 @pytest.mark.parametrize("phase", ["idle", "checking", "latest", "available", "downloading", "ready", "installing", "check_error", "download_error", "install_error"])
 @pytest.mark.parametrize("height", [600, 400])
 @pytest.mark.parametrize("width", [311, 356])
 def test_update_states_fit_compact_panel_with_accessible_controls(panel, phase, height, width):
+    expected_icons = {
+        "idle": ("refresh-cw", "refresh-cw"),
+        "checking": ("refresh-cw", "refresh-cw"),
+        "latest": ("check", "refresh-cw"),
+        "available": ("download", "download"),
+        "downloading": ("download", "download"),
+        "ready": ("arrow-up-to-line", "arrow-up-to-line"),
+        "installing": ("refresh-cw", "refresh-cw"),
+        "check_error": ("triangle-alert", "download"),
+        "download_error": ("triangle-alert", "download"),
+        "install_error": ("triangle-alert", "download"),
+    }
     state = dict(phase=phase, current_version="1.2.1", version="1.2.2", available=phase not in {"idle", "checking", "latest"}, received=42, total=100, error="网络超时，请稍后重试。" if phase.endswith("_error") else "")
     panel.add_init_script(f"window.updateState={json.dumps(state)}")
     panel.set_viewport_size({"width": width, "height": height})
     panel.goto("http://tokenbi.test/index.html")
     panel.locator("#settings-button").click()
     panel.locator("#update-action").scroll_into_view_if_needed()
+    assert_loaded_update_icons(panel, *expected_icons[phase])
     assert panel.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert panel.locator("footer").bounding_box()["y"] < height - 30
     assert panel.locator("#update-action").evaluate("e => e.scrollWidth <= e.clientWidth")
@@ -126,6 +150,7 @@ def test_settings_entry_reshow_and_silent_check_conflict_keep_primary_action(pan
         "更新已准备好 1.2.9" if ready else "发现新版本 1.2.9"
     )
     assert panel.locator("#update-symbol").get_attribute("data-tone") == "error"
+    assert_loaded_update_icons(panel, "triangle-alert", "arrow-up-to-line" if ready else "download")
     assert panel.locator("#update-action span").inner_text() == label
     assert panel.locator("#update-action").is_enabled()
     panel.locator("#update-recheck").click()
@@ -159,6 +184,7 @@ def test_offline_options_require_an_explicit_click_and_send_matching_approval(pa
     panel.locator("#settings-button").click()
     assert "暂时无法确认最新版本" in panel.locator("#update-description").inner_text()
     assert panel.locator("#update-recheck").inner_text() == "重新检查"
+    assert_loaded_update_icons(panel, "triangle-alert", "arrow-up-to-line" if ready else "download")
     assert panel.locator("#update-action span").inner_text() == f"{'继续安装' if ready else '继续下载'} {version}"
     assert not panel.evaluate("calls.some(c=>['download','install','continue_download','continue_install'].includes(c[1]))")
     panel.locator("#toggle-notes").click()
@@ -224,3 +250,12 @@ def test_hidden_panel_dismisses_stale_confirmation(panel):
     panel.evaluate("window.visible=false")
     panel.clock.run_for(2000)
     assert panel.locator("#confirm-dialog").is_hidden()
+
+
+def test_manual_recheck_clears_stale_error_icon_and_tone(panel):
+    panel.add_init_script("window.updateState={phase:'checking',checking:true,available:false,current_version:'1.3.2',error:'上次网络超时'}")
+    panel.goto("http://tokenbi.test/index.html")
+    panel.locator("#settings-button").click()
+    assert_loaded_update_icons(panel, "refresh-cw", "refresh-cw")
+    assert panel.locator("#update-symbol").get_attribute("data-tone") == "neutral"
+    assert panel.locator("#update-description").inner_text() == "正在连接更新服务…"

@@ -125,13 +125,26 @@ export function updateModel(update = {}) {
   const canContinue = !disabled && update.available && approval?.token
     && approval.version === version
     && approval.action === (ready ? 'continue_install' : 'continue_download');
+  const finalAction = canContinue ? approval.action : action;
+  const activeError = !disabled && Boolean(update.error);
+  const showError = error || activeError;
+  const statusIcon = showError ? 'triangle-alert' : icon;
+  const actionIcon = phase === 'installing'
+    ? 'refresh-cw'
+    : ({
+      check: 'refresh-cw',
+      download: 'download',
+      continue_download: 'download',
+      install: 'arrow-up-to-line',
+      continue_install: 'arrow-up-to-line',
+    }[finalAction] || 'refresh-cw');
   const recheck = !disabled && update.available && (phase === 'available' || phase === 'ready' || error);
-  return { phase, title, description: update.error || (update.preparing ? '正在确认最新版本…' : description),
+  return { phase, title, description: showError && update.error ? update.error : (update.preparing ? '正在确认最新版本…' : description),
     label: canContinue ? `继续${ready ? '安装' : '下载'} ${version}` : label,
-    action: canContinue ? approval.action : action, approval: canContinue ? approval.token : undefined,
+    action: finalAction, icon: statusIcon, actionIcon, approval: canContinue ? approval.token : undefined,
     revision: update.revision, disabled, checking, recheck, ready,
     progress: phase === 'downloading' && !update.preparing,
-    pending: Boolean(update.available), tone: update.error || error ? 'error' : phase === 'ready' || phase === 'latest' ? 'success' : update.available ? 'available' : 'neutral',
+    pending: Boolean(update.available), tone: showError ? 'error' : phase === 'ready' || phase === 'latest' ? 'success' : update.available ? 'available' : 'neutral',
     percent: update.total > 0 ? Math.min(100, Math.floor((update.received || 0) / update.total * 100)) : null,
   };
 }

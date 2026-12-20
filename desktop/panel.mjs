@@ -296,7 +296,7 @@ function renderUpdate() {
   $('update-notice').textContent = updateNotice;
   $('update-notice').hidden = !updateNotice;
   $('update-action').querySelector('span').textContent = model.label;
-  $('update-action').querySelector('img').src = `./assets/${model.icon}.svg`;
+  $('update-action').querySelector('img').src = `./assets/${model.actionIcon}.svg`;
   $('release-notes').hidden = !model.pending;
   $('release-version').textContent = `${update.version || ''} 更新内容`;
   $('notes-copy').textContent = update.notes || '此版本未提供更新说明。';

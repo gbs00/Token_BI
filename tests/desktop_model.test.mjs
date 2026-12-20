@@ -66,16 +66,24 @@ test('disconnect or missing account hides reset metadata', () => {
   assert.equal(viewModel({dashboard}).resetCredits.available_count, 3);
 });
 
-test('every update phase maps to an explicit action and busy guard', () => {
-  for (const [phase, action, disabled] of [
-    ['idle','check',false], ['checking','check',true], ['latest','check',false],
-    ['available','download',false], ['downloading','download',true],
-    ['ready','install',false], ['installing','install',true],
-    ['check_error','check',false], ['download_error','download',false], ['install_error','download',false],
+test('every update phase maps to an explicit action, valid icons, and busy guard', () => {
+  for (const [phase, action, disabled, icon, actionIcon] of [
+    ['idle', 'check', false, 'refresh-cw', 'refresh-cw'],
+    ['checking', 'check', true, 'refresh-cw', 'refresh-cw'],
+    ['latest', 'check', false, 'check', 'refresh-cw'],
+    ['available', 'download', false, 'download', 'download'],
+    ['downloading', 'download', true, 'download', 'download'],
+    ['ready', 'install', false, 'arrow-up-to-line', 'arrow-up-to-line'],
+    ['installing', 'install', true, 'refresh-cw', 'refresh-cw'],
+    ['check_error', 'check', false, 'triangle-alert', 'refresh-cw'],
+    ['download_error', 'download', false, 'triangle-alert', 'download'],
+    ['install_error', 'download', false, 'triangle-alert', 'download'],
   ]) {
     const model = updateModel({phase});
     assert.equal(model.action, action, phase);
     assert.equal(model.disabled, disabled, phase);
+    assert.equal(model.icon, icon, phase);
+    assert.equal(model.actionIcon, actionIcon, phase);
     assert.ok(model.label && model.title);
   }
 });
@@ -83,6 +91,8 @@ test('pending update survives failed checks and indeterminate downloads', () => 
   const model = updateModel({phase:'check_error',available:true,error:'网络暂不可用'});
   assert.equal(model.pending, true);
   assert.equal(model.action, 'download');
+  assert.equal(model.icon, 'triangle-alert');
+  assert.equal(model.actionIcon, 'download');
   assert.equal(model.description, '网络暂不可用');
   assert.equal(updateModel({received:100}).percent, null);
   assert.equal(updateModel({received:25,total:100}).percent, 25);
@@ -91,10 +101,12 @@ test('pending update survives failed checks and indeterminate downloads', () => 
 });
 
 test('background checks and check errors preserve the pending version and primary action', () => {
-  for (const [phase, action] of [['available', 'download'], ['ready', 'install']]) {
+  for (const [phase, action, expectedIcon] of [['available', 'download', 'download'], ['ready', 'install', 'arrow-up-to-line']]) {
     const snapshot = {phase, available:true, package_ready:phase === 'ready', version:'1.3.0', revision:'12'};
     const checking = updateModel({...snapshot, checking:true});
     assert.equal(checking.action, action);
+    assert.equal(checking.icon, expectedIcon);
+    assert.equal(checking.actionIcon, expectedIcon);
     assert.equal(checking.revision, '12');
     assert.equal(checking.disabled, false);
     assert.equal(checking.recheck, true);
@@ -103,25 +115,41 @@ test('background checks and check errors preserve the pending version and primar
     const failed = updateModel({...snapshot, error:'网络超时'});
     assert.equal(failed.phase, phase);
     assert.equal(failed.action, action);
+    assert.equal(failed.icon, 'triangle-alert');
+    assert.equal(failed.actionIcon, expectedIcon);
     assert.equal(failed.recheck, true);
     assert.equal(failed.description, '网络超时');
     assert.equal(failed.disabled, false);
     assert.equal(failed.tone, 'error');
-    assert.equal(updateModel({...snapshot, phase:'check_error', error:'清单无效'}).action, action);
+    const checkErr = updateModel({...snapshot, phase:'check_error', error:'清单无效'});
+    assert.equal(checkErr.action, action);
+    assert.equal(checkErr.icon, 'triangle-alert');
+    assert.equal(checkErr.actionIcon, expectedIcon);
   }
-  assert.equal(updateModel({phase:'install_error', available:true, package_ready:true}).action, 'install');
+  const installErrReady = updateModel({phase:'install_error', available:true, package_ready:true});
+  assert.equal(installErrReady.action, 'install');
+  assert.equal(installErrReady.icon, 'triangle-alert');
+  assert.equal(installErrReady.actionIcon, 'arrow-up-to-line');
   assert.equal(updateModel({phase:'check_error', available:false}).recheck, false);
+  const rechecking = updateModel({phase:'checking', checking:true, error:'上次检查失败'});
+  assert.equal(rechecking.icon, 'refresh-cw');
+  assert.equal(rechecking.actionIcon, 'refresh-cw');
+  assert.equal(rechecking.tone, 'neutral');
+  assert.equal(rechecking.description, '正在连接更新服务…');
 });
 
 test('offline choices display the exact version and only send the matching approval', () => {
   for (const ready of [false, true]) {
     const action = ready ? 'continue_install' : 'continue_download';
+    const expectedActionIcon = ready ? 'arrow-up-to-line' : 'download';
     const state = {phase:ready ? 'install_error' : 'download_error', available:true,
       package_ready:ready, version:'1.3.0', revision:'12',
       error:'暂时无法确认最新版本，上次发现版本为 1.3.0。',
       continue:{action, version:'1.3.0', token:'14'}};
     const model = updateModel(state);
     assert.equal(model.action, action);
+    assert.equal(model.icon, 'triangle-alert');
+    assert.equal(model.actionIcon, expectedActionIcon);
     assert.equal(model.label, ready ? '继续安装 1.3.0' : '继续下载 1.3.0');
     assert.equal(model.approval, '14');
     assert.equal(model.recheck, true);
