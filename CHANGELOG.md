@@ -4,7 +4,7 @@
 
 ## v1.3.2 - Antigravity 冷启动历史缓存预览、账号隐私隔离与风控加固
 
-日期：2026-12-20。本地签名包已构建并完成全链路验证（准备推送发布），沿用原 Updater 密钥提供 DMG、签名更新归档与版本清单，详见[更新说明](docs/RELEASE_NOTES_v1.3.2.md)与[发布验证](docs/releases/v1.3.2-verification.md)。
+日期：2026-12-20。已于 19:13:28（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.2)并设为最新版，发布源码 `12432b0`。沿用原 Updater 密钥，全部 5 个公开附件的无认证下载与 SHA-256 校验通过，详见[更新说明](docs/RELEASE_NOTES_v1.3.2.md)、[发布验证](docs/releases/v1.3.2-verification.md)与[发布回执](docs/releases/v1.3.2-release.md)。
 
 - 新增只读预加载通道 `load_unverified()` 与独立 `_pending_snapshot` 缓冲区：Mac 本机菜单栏面板冷启动秒出匿名历史预览并标注「历史记录 · 正在确认账号 / 暂未确认账号」，后台确认同账号后平滑转为「上次数据 · 更新中…」并校准为最新数据；离线或 CLI 格式异常时不误删磁盘缓存。
 - 严格守住局域网副屏与菜单栏隐私边界：拆分公共路由（`/health`、`/dashboard`、`/dashboard/refresh`）与本机回环管理路由，强制单 Host/Origin 合法性校验并关闭 Uvicorn 代理头信任（`proxy_headers=False`）；公共接口、服务端首屏 HTML 与菜单栏 Tooltip 在身份未确认前绝不泄露历史额度与脱敏邮箱。
