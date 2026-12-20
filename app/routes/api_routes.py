@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -8,32 +9,66 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from app.http_access import allows_local_management
 from app.models.account import AccountStatus, CreateAccountRequest
 from app.models.usage_snapshot import DashboardPayload, PageState
 from app.services.provider_prefs import RefreshMode
 from app.services.refresh_request import RequestStatus, refresh_request
 from app.services.usage_connectors import mask_identity
-from app.http_access import allows_local_management
 
 
-def require_api_access(request: Request) -> None:
-    public_routes = {
-        ("GET", "/api/v1/dashboard"),
-        ("POST", "/api/v1/dashboard/refresh"),
-        ("GET", "/api/v1/health"),
-    }
+_AUTHORITY = re.compile(
+    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::(?P<port>[0-9]{1,5}))?"
+)
+_HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def _validated_host(authority: str) -> str:
+    match = _AUTHORITY.fullmatch(authority)
+    if not match or int(match["port"] or 0) > 65535:
+        raise HTTPException(status_code=403, detail="无效的主机地址。")
+    host = match["host"]
+    if host.startswith("["):
+        try:
+            return str(ipaddress.IPv6Address(host[1:-1]))
+        except ValueError:
+            raise HTTPException(status_code=403, detail="无效的 IPv6 地址。") from None
+    name = host.removesuffix(".")
+    if len(name) > 253 or not all(_HOST_LABEL.fullmatch(label) for label in name.split(".")):
+        raise HTTPException(status_code=403, detail="无效的主机名。")
+    return host.lower()
+
+
+def _request_host(request: Request) -> str:
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1 or len(request.headers.getlist("origin")) > 1:
+        raise HTTPException(status_code=403, detail="无效的请求头。")
+    return _validated_host(hosts[0])
+
+
+def require_public_access(request: Request) -> None:
+    _request_host(request)
     origin = request.headers.get("origin")
-    if (request.method, request.url.path.rstrip("/")) in public_routes:
-        if request.method == "POST" and origin and origin != str(request.base_url).rstrip("/"):
+    if request.method == "POST" and origin is not None:
+        if origin != f"{request.scope['scheme']}://{request.headers['host']}":
             raise HTTPException(status_code=403, detail="不允许跨站发起同步。")
-        return
-    if not allows_local_management(
-        request.client.host if request.client else "", request.url.hostname or "", origin,
-    ):
+
+
+def require_local_management(request: Request) -> None:
+    host = _request_host(request)
+    origin = request.headers.get("origin")
+    if origin is not None:
+        scheme, _, authority = origin.partition("://")
+        if scheme not in {"http", "https"}:
+            raise HTTPException(status_code=403, detail="无效的请求来源。")
+        _validated_host(authority)
+    if not allows_local_management(request.client.host if request.client else "", host, origin):
         raise HTTPException(status_code=403, detail="账号和运维操作仅允许在 Mac 本机控制台执行。")
 
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_access)])
+router = APIRouter(prefix="/api/v1")
+public_router = APIRouter(dependencies=[Depends(require_public_access)])
+management_router = APIRouter(dependencies=[Depends(require_local_management)])
 MAIN_SERVICE_MARKER = "token-bi-main-service"
 _REFRESH_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="token-bi-refresh")
 
@@ -59,7 +94,7 @@ _METRICS = {"__all__": {"metric_type", "label", "key", "group_id", "remaining_pc
 _RESETS = {"available_count", "expires_at", "details_stale", "details_updated_at"}
 _PROVIDER = {
     "provider_id": True, "label": True, "state": True, "availability": True, "enabled": True,
-    "attempt_id": True, "attempt_status": True,
+    "attempt_id": True, "attempt_status": True, "unverified_preview": True,
     "syncing": True, "message": True, "account_label": True, "cli_version": True, "refresh_mode": True,
     "summary": _SUMMARY, "reset_credits": _RESETS,
     "groups": {"__all__": {"group_id": True, "label": True, "metrics": _METRICS}},
@@ -72,8 +107,19 @@ _DASHBOARD = {
 }
 
 
-def _public_dashboard(payload: DashboardPayload) -> dict:
+def _public_dashboard(payload: DashboardPayload, *, include_unverified_preview: bool = False) -> dict:
     result = payload.model_dump(mode="json", include=_DASHBOARD)
+    agy = result["providers"].get("antigravity")
+    if agy and agy.get("unverified_preview"):
+        if include_unverified_preview and agy["enabled"] and agy["availability"] in {"detecting", "probe_failed"}:
+            agy["account_label"] = None
+        else:
+            # Fail closed even if a caller accidentally passes a panel snapshot to a public route.
+            del result["providers"]["antigravity"]
+    elif agy and agy["availability"] in {"detecting", "probe_failed"}:
+        agy["account_label"] = None
+        agy["groups"] = []
+        agy["summary"].update(updated_at=None, last_success_at=None)
     if result["account"]:
         result["account"]["masked_email"] = mask_identity(result["account"]["masked_email"])
     for provider in result["providers"].values():
@@ -119,7 +165,7 @@ def _filter_public_text(fields: dict) -> None:
                 fields[key] = None
 
 
-@router.get("/accounts")
+@management_router.get("/accounts")
 def list_accounts(request: Request) -> dict[str, list[dict[str, str]]]:
     container = request.app.state.container
     if not container.account_service.access_state()[0]:
@@ -136,7 +182,7 @@ def list_accounts(request: Request) -> dict[str, list[dict[str, str]]]:
     return {"items": items}
 
 
-@router.get("/health")
+@public_router.get("/health")
 def health(request: Request) -> dict:
     return {
         "ok": True,
@@ -147,11 +193,14 @@ def health(request: Request) -> dict:
     }
 
 
-@router.get("/runtime-status")
+@management_router.get("/runtime-status")
 def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = False) -> dict:
     container = request.app.state.container
-    cached = container.get_aggregated_dashboard(viewer=viewer, trigger_swr=swr)
-    dashboard = _public_dashboard(cached)
+    # require_local_management has already checked client, Host and Origin for this local-only route.
+    # The icon reads the same route without viewer=panel. Public routes never opt in.
+    panel = viewer == "panel"
+    cached = container.get_aggregated_dashboard(viewer=viewer, trigger_swr=swr, include_unverified_preview=panel)
+    dashboard = _public_dashboard(cached, include_unverified_preview=panel)
     summary = dashboard["summary"]
     usage = {
         "state": dashboard["state"],
@@ -177,14 +226,14 @@ def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = F
     }
 
 
-@router.get("/dashboard")
+@public_router.get("/dashboard")
 def get_dashboard(request: Request, account_id: Optional[str] = None, swr: bool = False) -> dict:
     container = request.app.state.container
     payload = container.get_aggregated_dashboard(account_id=account_id, viewer="dashboard", trigger_swr=swr)
     return _public_dashboard(payload)
 
 
-@router.post("/accounts", status_code=status.HTTP_201_CREATED)
+@management_router.post("/accounts", status_code=status.HTTP_201_CREATED)
 def create_account(request: Request, body: CreateAccountRequest) -> dict:
     container = request.app.state.container
     account = container.account_service.create_account(body)
@@ -195,7 +244,7 @@ def create_account(request: Request, body: CreateAccountRequest) -> dict:
     }
 
 
-@router.post("/accounts/{account_id}/validate")
+@management_router.post("/accounts/{account_id}/validate")
 def validate_account(request: Request, account_id: str) -> dict:
     container = request.app.state.container
     account = container.account_service.get_account(account_id)
@@ -217,7 +266,7 @@ def validate_account(request: Request, account_id: str) -> dict:
     }
 
 
-@router.get("/accounts/{account_id}/session")
+@management_router.get("/accounts/{account_id}/session")
 def get_account_session(request: Request, account_id: str) -> dict:
     container = request.app.state.container
     account = container.account_service.get_account(account_id)
@@ -231,7 +280,7 @@ def get_account_session(request: Request, account_id: str) -> dict:
     }
 
 
-@router.post("/accounts/{account_id}/reauth")
+@management_router.post("/accounts/{account_id}/reauth")
 def reauth_account(request: Request, account_id: str) -> dict:
     container = request.app.state.container
     account = container.account_service.get_account(account_id)
@@ -254,7 +303,7 @@ def reauth_account(request: Request, account_id: str) -> dict:
     }
 
 
-@router.post("/account-session/login")
+@management_router.post("/account-session/login")
 def login_account_session(request: Request) -> dict:
     container = request.app.state.container
     container.usage_sync_coordinator.resume()
@@ -301,7 +350,7 @@ def login_account_session(request: Request) -> dict:
     }
 
 
-@router.post("/account-session/logout")
+@management_router.post("/account-session/logout")
 def logout_account_session(request: Request, account_id: Optional[str] = None) -> dict:
     container = request.app.state.container
     account = container.account_service.preferred_account(account_id)
@@ -329,7 +378,7 @@ def logout_account_session(request: Request, account_id: Optional[str] = None) -
     }
 
 
-@router.post("/accounts/{account_id}/minimize-worker")
+@management_router.post("/accounts/{account_id}/minimize-worker")
 def minimize_account_worker(request: Request, account_id: str) -> dict:
     container = request.app.state.container
     account = container.account_service.get_account(account_id)
@@ -339,7 +388,7 @@ def minimize_account_worker(request: Request, account_id: str) -> dict:
     return {"account_id": account_id, "minimized": minimized}
 
 
-@router.get("/diagnostics")
+@management_router.get("/diagnostics")
 def diagnostics(request: Request) -> dict:
     container = request.app.state.container
     agy = container.antigravity_sync_coordinator.get_snapshot()
@@ -443,17 +492,21 @@ def diagnostics(request: Request) -> dict:
     return {"items": items}
 
 
-@router.post("/providers/antigravity/settings")
+@management_router.post("/providers/antigravity/settings")
 def antigravity_settings(request: Request, body: AntigravitySettings) -> dict:
     coordinator = request.app.state.container.antigravity_sync_coordinator
     try:
         snapshot = coordinator.update_preferences(body.enabled, body.refresh_mode)
     except OSError:
         raise HTTPException(status_code=500, detail="无法保存 Antigravity 设置。") from None
-    return {"ok": True, "provider_prefs": coordinator.preferences(), "provider": snapshot.model_dump(mode="json")}
+    return {
+        "ok": True,
+        "provider_prefs": coordinator.preferences(),
+        "provider": snapshot.model_dump(mode="json", include=_PROVIDER),
+    }
 
 
-@router.post("/providers/antigravity/redetect")
+@management_router.post("/providers/antigravity/redetect")
 def antigravity_redetect(request: Request) -> dict:
     snapshot = request.app.state.container.antigravity_sync_coordinator.redetect()
     detected = snapshot.availability == "available"
@@ -475,7 +528,7 @@ def antigravity_redetect(request: Request) -> dict:
     }
 
 
-@router.post("/providers/antigravity/login")
+@management_router.post("/providers/antigravity/login")
 def antigravity_login(request: Request) -> dict:
     started = request.app.state.container.antigravity_sync_coordinator.trigger_login()
     return {
@@ -484,7 +537,7 @@ def antigravity_login(request: Request) -> dict:
     }
 
 
-@router.post("/dashboard/refresh")
+@public_router.post("/dashboard/refresh")
 def refresh_dashboard(request: Request, account_id: Optional[str] = None, async_mode: bool = False) -> dict:
     container = request.app.state.container
     agy = container.antigravity_sync_coordinator
@@ -527,3 +580,7 @@ def refresh_dashboard(request: Request, account_id: Optional[str] = None, async_
         }
     result["refresh_results"] = summaries
     return result
+
+
+router.include_router(public_router)
+router.include_router(management_router)

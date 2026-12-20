@@ -249,3 +249,29 @@ def test_dashboard_async_tracks_two_sources_without_replacing_unchanged_rows(pag
     page.evaluate("Object.assign(quota.providers.antigravity, {syncing:false,attempt_status:'failed'})")
     page.clock.run_for(1400)
     assert "部分成功" in page.locator("[data-toast]").inner_text()
+
+
+@pytest.mark.parametrize("with_rows", [True, False])
+def test_disconnect_stops_provider_badges_until_recovery(page, with_rows):
+    page.add_init_script("""
+      window.offline = false;
+      const rows = %s ? [{metric_type:'weekly', remaining_pct:42}] : [];
+      const data = {state:'ready', metrics:rows, providers:{
+        codex:{syncing:true},
+        antigravity:{availability:'available', state:'stale', syncing:true, groups:[{metrics:rows}]}
+      }};
+      window.fetch = async () => {
+        if (offline) throw new Error('offline');
+        return new Response(JSON.stringify(data));
+      };
+    """ % json.dumps(with_rows))
+    page.goto("http://tokenbi.test/dashboard")
+    badges = page.locator("[data-provider-badge]")
+    assert badges.all_text_contents() == ["更新中…", "上次数据 · 更新中…" if with_rows else "更新中…"]
+    page.evaluate("window.offline = true")
+    page.clock.run_for(1300)
+    assert not page.locator(".provider-badge.syncing").count()
+    assert badges.all_text_contents() == (["上次记录"] * 2 if with_rows else [""] * 2)
+    assert page.locator("[data-provider-badge]:visible").count() == (2 if with_rows else 0)
+    page.evaluate("window.offline = false; window.dispatchEvent(new Event('online'))")
+    assert page.locator(".provider-badge.syncing").count() == 2

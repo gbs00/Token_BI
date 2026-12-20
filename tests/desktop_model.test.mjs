@@ -22,7 +22,9 @@ test('reset time uses backend deadline and same minute rounding as dashboard', (
   const now = Date.parse('2026-09-12T00:00:00Z');
   assert.equal(resetRemaining('2026-09-12T03:38:00Z',now), '3h 38m');
   assert.equal(resetRemaining('2026-09-15T09:00:00Z',now), '3d 9h');
-  assert.equal(resetRemaining('2026-09-11T03:00:00Z',now), '即将重置');
+  assert.equal(resetRemaining('2026-09-12T00:01:00Z',now), '即将重置');
+  assert.equal(resetRemaining('2026-09-12T00:00:00Z',now), '等待更新');
+  assert.equal(resetRemaining('2026-09-11T03:00:00Z',now), '等待更新');
   assert.equal(resetRemaining(null,now), null);
 });
 test('last success does not advance to last attempt time', () => {
@@ -192,6 +194,31 @@ test('codex logout hides codex metrics while keeping antigravity visible', () =>
   assert.equal(availabilityLabel('available', '1.5.30'), 'v1.5.30 · 已连接');
 });
 
+test('only explicitly marked history can show before login, without the old account', () => {
+  const agy = {
+    enabled: true, state: 'stale', syncing: true, account_label: 'old****@example.test',
+    groups: [{group_id:'gemini', metrics:[{metric_type:'session', remaining_pct:0}]}],
+  };
+  const model = fields => viewModel({ dashboard: { providers: { antigravity: { ...agy, ...fields } } } });
+  for (const [availability, badge] of [
+    ['detecting', '历史记录 · 正在确认账号'], ['probe_failed', '历史记录 · 暂未确认账号'],
+  ]) {
+    const preview = model({ availability, unverified_preview: true, syncing: availability === 'detecting' });
+    assert.equal(preview.antigravityBadge, badge);
+    assert.equal(preview.antigravity.account_label, null);
+    assert.equal(preview.antigravityMetrics[0].remaining_pct, 0);
+    assert.deepEqual(model({availability}).antigravityMetrics, []);
+  }
+  for (const availability of ['available', 'not_logged_in', 'logging_in', 'disabled', 'api_key']) {
+    assert.deepEqual(model({availability, unverified_preview:true}).antigravityMetrics, []);
+  }
+  const verified = model({ availability: 'available' });
+  assert.equal(verified.antigravityBadge, '上次数据 · 更新中…');
+  assert.equal(verified.antigravity.account_label, agy.account_label);
+  assert.equal(model({availability:'available', syncing:false}).antigravityBadge, '上次记录');
+  assert.equal(model({availability:'available', state:'ready'}).antigravityBadge, '更新中…');
+});
+
 test('antigravity auto-hides when not_installed or disabled', () => {
   for (const availability of ['not_installed', 'disabled']) {
     const model = viewModel({
@@ -223,7 +250,7 @@ test('antigravity fast-polls only while syncing or actively logging in without e
     });
     assert.equal(model.antigravitySyncing, false);
   }
-  assert.equal(availabilityLabel('probe_failed'), '检测超时，请重试');
+  assert.equal(availabilityLabel('probe_failed'), '暂未确认账号，请重试');
 });
 
 import '../app/static/js/refresh.js';
@@ -336,5 +363,29 @@ test('preview disables and invalidates only the disconnected provider', async t 
   for (const name of ['codex', 'antigravity']) {
     assert.equal(resumed[name].status, 'started');
     assert.notEqual(resumed[name].attempt_id, both.refresh_requests[name].attempt_id);
+  }
+});
+
+test('disconnected providers stop syncing and only verified quota survives', () => {
+  const metric = { metric_type: 'weekly', remaining_pct: 42 };
+  const offline = (fields, enabled = true) => viewModel({
+    healthy: false, provider_prefs: { antigravity: { enabled } },
+    dashboard: { state: 'ready', metrics: [metric], providers: {
+      codex: { syncing: true },
+      antigravity: { availability: 'available', syncing: true, groups: [{ metrics: [metric] }], ...fields },
+    } },
+  });
+  const cached = offline({});
+  assert.equal(cached.state, 'stale');
+  assert.equal(cached.codexSyncing, false);
+  assert.equal(cached.antigravity.state, 'stale');
+  assert.equal(cached.antigravitySyncing, false);
+  assert.equal(cached.antigravityBadge, '上次记录');
+  assert.equal(offline({ groups: [] }).antigravityBadge, '');
+  for (const model of [offline({ unverified_preview: true }), offline({ availability: 'logging_in' }), offline({}, false)]) {
+    assert.equal(model.antigravity, null);
+    assert.equal(model.antigravityLoggingIn, false);
+    assert.equal(model.antigravitySyncing, false);
+    assert.equal(model.showAntigravity, false);
   }
 });

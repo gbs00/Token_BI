@@ -30,6 +30,14 @@ GROUP_NAMES = {
     "claude and gpt models": ("claude_gpt", "Claude/GPT"),
 }
 _SOURCE = {"source_type": "cli", "source_detail": "agy_usage_json"}
+_SIGNED_OUT = re.compile(
+    r"(?:error:\s*)?(?:you are (?:currently )?)?not (?:signed|logged) in\.?"
+    r"""(?:\s+(?:please )?run [`'"]?agy login[`'"]?(?: to (?:sign in|log in|authenticate))?\.?)?""", re.I,
+)
+_API_KEY = re.compile(
+    r"(?:(?:using|signed in with) (?:an? )?(?:gemini )?api[ _-]?key(?: mode)?|"
+    r"signed in as \S+ \((?:gemini )?api[ _-]?key\))\.?", re.I,
+)
 
 
 class AgyUnavailableError(RuntimeError):
@@ -245,6 +253,12 @@ class AntigravityConnector:
         finally:
             self._unregister_process(process)
         if process.returncode:
+            # Only an explicit negative status can invalidate a stored account. A generic
+            # authentication error (even one suggesting "agy login") is inconclusive.
+            if args == ("login", "--status"):
+                status = (stdout + "\n" + stderr).strip()
+                if _SIGNED_OUT.fullmatch(status) or _API_KEY.fullmatch(status):
+                    return status
             _raise_failure(stdout + "\n" + stderr)
         return stdout or stderr
 
@@ -252,20 +266,21 @@ class AntigravityConnector:
         output = self._run("--version")
         match = re.search(r"(?<![\d.])(\d{1,5}\.\d{1,5}\.\d{1,5})(?!\d)", output)
         version = match.group(1) if match else None
-        if not version or tuple(map(int, version.split("."))) < MIN_VERSION:
+        if not version:
+            raise AnalyticsPageChangedError("无法识别 Antigravity CLI 版本。")
+        if tuple(map(int, version.split("."))) < MIN_VERSION:
             raise AgyUnavailableError("unsupported_version", version)
         return version
 
     def check_login_status(self) -> LoginStatus:
-        try:
-            output = self._run("login", "--status")
-        except SessionExpiredError:
+        output = self._run("login", "--status")
+        if _SIGNED_OUT.fullmatch(output):
             return LoginStatus("not_logged_in")
-        if re.search(r"api[ _-]?key", output, re.I):
+        if _API_KEY.fullmatch(output):
             return LoginStatus("api_key")
-        match = re.search(r"Signed in as ([^\s@()]+@[-.\w]+) \(Google OAuth\)\.?", output, re.I)
+        match = re.fullmatch(r"Signed in as ([^\s@()*]+@[-.\w]+) \(Google OAuth\)\.?", output, re.I)
         if not match:
-            return LoginStatus("not_logged_in")
+            _raise_failure(output)
         email = match.group(1)
         return LoginStatus("available", mask_identity(email), identity_key(email))
 

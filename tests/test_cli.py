@@ -4,6 +4,7 @@ import re
 import socket
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,21 +26,25 @@ def test_cli_has_main_server_command():
 
 
 @pytest.mark.parametrize("dual_stack", [False, True])
-def test_main_server_disables_access_logs_for_frequent_cached_reads(monkeypatch, dual_stack):
+def test_main_server_disables_access_logs_and_proxy_headers(monkeypatch, dual_stack):
     import uvicorn
     import app.cli
 
-    calls = []
-    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append(kwargs))
-    monkeypatch.setattr(uvicorn, "Config", lambda *args, **kwargs: calls.append(kwargs) or kwargs)
-    monkeypatch.setattr(uvicorn, "Server", lambda config: SimpleNamespace(run=lambda **kwargs: None))
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+    run, config = Mock(), Mock()
+    monkeypatch.setattr(uvicorn, "run", run)
+    monkeypatch.setattr(uvicorn, "Config", config)
+    monkeypatch.setattr(uvicorn, "Server", Mock())
     monkeypatch.setattr(app.cli.socket, "has_ipv6", True)
     monkeypatch.setattr(app.cli, "create_dual_stack_listener", lambda port: SimpleNamespace(close=lambda: None))
 
     run_main_server(object(), "0.0.0.0" if dual_stack else "127.0.0.1", 8787)
 
-    assert len(calls) == 1
-    assert calls[0]["access_log"] is False
+    expected, unused = (config, run) if dual_stack else (run, config)
+    expected.assert_called_once()
+    unused.assert_not_called()
+    assert expected.call_args.kwargs["access_log"] is False
+    assert expected.call_args.kwargs["proxy_headers"] is False
 
 
 def test_dual_stack_listener_accepts_ipv4_and_ipv6() -> None:

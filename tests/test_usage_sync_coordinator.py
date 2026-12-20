@@ -323,7 +323,7 @@ def test_transient_failure_preserves_last_success_and_account_state(container) -
 
 
 @pytest.mark.parametrize("new_email", ["other@example.com", "user.two@example.com", "user.one@example.com"])
-def test_local_oauth_identity_is_checked_before_network_failure(container, tmp_path, new_email):
+def test_local_oauth_identity_is_checked_before_network_failure(wait_release, container, tmp_path, new_email):
     path = tmp_path / "auth.json"
     def login(email):
         encoded = base64.urlsafe_b64encode(json.dumps({"email": email}).encode()).decode().rstrip("=")
@@ -334,7 +334,7 @@ def test_local_oauth_identity_is_checked_before_network_failure(container, tmp_p
     def fetch(*_args):
         if failing:
             started.set()
-            assert release.wait(3)
+            wait_release(release, timeout=3)
             raise ConnectorNetworkError("offline")
         return {"weekly_remaining_pct": 82}
     manager = UsageConnectorManager([CodexOAuthConnector(auth_paths=[path], http_get=fetch)])
@@ -358,7 +358,7 @@ def test_local_oauth_identity_is_checked_before_network_failure(container, tmp_p
     finally:
         release.set()
         worker.join(3)
-    assert not worker.is_alive()
+        assert not worker.is_alive() and coordinator._fetch_done.wait(1)
     result = coordinator.get_dashboard()
     restored, _, _ = _build_coordinator(container, manager)
     if new_email != "user.one@example.com":
@@ -609,26 +609,28 @@ def test_account_fingerprint_invalidates_memory_and_disk_cache(container):
     assert not store.snapshot_path.exists()
 
 
-def test_codex_clear_and_disconnect_do_not_cancel_inflight_antigravity(container, agy_stub, monkeypatch):
+def test_codex_clear_and_disconnect_do_not_cancel_inflight_antigravity(wait_release, container, agy_stub, monkeypatch):
     sync = container.antigravity_sync_coordinator
     monkeypatch.setattr(sync, "_connector", agy_stub)
     started, release = threading.Event(), threading.Event()
 
     def blocked():
         started.set()
-        assert release.wait(2)
+        wait_release(release, timeout=2)
         return agy_stub.fetch_usage.return_value
 
     agy_stub.fetch_usage.side_effect = blocked
     sync.update_preferences(enabled=True)
-    assert started.wait(1)
+    job = sync._job
     try:
+        assert started.wait(1)
         container.usage_sync_coordinator.clear()
         container.usage_sync_coordinator.disconnect()
         assert sync.get_snapshot().syncing
     finally:
         release.set()
-    assert sync.refresh().state == PageState.READY
+        assert job is not None and job.wait(2)
+    assert sync.get_snapshot().state == PageState.READY
     cached = container.antigravity_snapshot_store.snapshot_path.read_bytes()
     container.usage_sync_coordinator.clear()
     assert container.antigravity_snapshot_store.snapshot_path.read_bytes() == cached
@@ -717,7 +719,7 @@ def test_failure_backoff_precedes_cooldown_and_swr_waits_twenty_seconds(containe
 
 
 @pytest.mark.parametrize("stage", ["account", "snapshot"])
-def test_fsync_does_not_block_reads_and_old_write_cannot_replace_new_snapshot(container, monkeypatch, stage):
+def test_fsync_does_not_block_reads_and_old_write_cannot_replace_new_snapshot(wait_release, container, monkeypatch, stage):
     from app.services import local_json_store
     from concurrent.futures import ThreadPoolExecutor
 
@@ -737,7 +739,7 @@ def test_fsync_does_not_block_reads_and_old_write_cannot_replace_new_snapshot(co
         calls.append(fd)
         if len(calls) == (1 if stage == "account" else 2):
             entered.set()
-            assert release.wait(3)
+            wait_release(release, timeout=3)
         return original(fd)
 
     monkeypatch.setattr(sync, "_execute", execute)
@@ -759,7 +761,7 @@ def test_fsync_does_not_block_reads_and_old_write_cannot_replace_new_snapshot(co
         saved = store.snapshot_path.read_bytes()
     finally:
         release.set()
-    assert drained.wait(1)
+        assert drained.wait(1)
     assert sync.get_dashboard().account == new.account
     assert store.snapshot_path.read_bytes() == saved
     assert store.load(new.account).metrics == new.metrics
@@ -789,14 +791,14 @@ def test_stop_and_new_generation_never_join_draining_fetch(container):
         sync.stop()
 
 
-def test_deadline_covers_local_identity_before_any_upstream_call(container, monkeypatch):
+def test_deadline_covers_local_identity_before_any_upstream_call(wait_release, container, monkeypatch):
     _create_active_account(container)
     sync, manager, store = _build_coordinator(container)
     sync.SYNC_TIMEOUT_SECONDS = 0.1
     release = threading.Event()
 
     def slow_identity():
-        assert release.wait(2)
+        wait_release(release, timeout=2)
 
     monkeypatch.setattr(manager, "local_identity", slow_identity)
     try:
@@ -805,7 +807,7 @@ def test_deadline_covers_local_identity_before_any_upstream_call(container, monk
         assert payload.state == PageState.ERROR and flags["attempt_status"] == "failed"
     finally:
         release.set()
-    assert sync._fetch_done.wait(1)
+        assert sync._fetch_done.wait(1)
     assert not store.snapshot_path.exists() and manager.calls == 0
 
 

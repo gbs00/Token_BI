@@ -73,11 +73,32 @@ function buildRow(metric, displayLabel) {
   return article;
 }
 
+function setAntigravity(provider, prefs = status?.provider_prefs) {
+  const dashboard = status?.dashboard;
+  status = { ...status, provider_prefs: prefs, dashboard: {
+    ...dashboard, providers: { ...dashboard?.providers, antigravity: provider },
+  } };
+}
+
+function discardPreview() {
+  if (status?.dashboard?.providers?.antigravity?.unverified_preview) setAntigravity(null);
+}
+
 function render() {
+  if (boot.phase !== 'ready') {
+    ++serial; // Ignore reads started before the service restarted, even after it returns.
+    if (status) status = { ...status, healthy: false };
+  }
+  if (status?.healthy === false) {
+    discardPreview();
+    if (['正在更新额度…', '正在同步，请稍候'].includes($('feedback').textContent)) feedback('');
+  }
   const model = viewModel(status);
   const hasMetrics = model.metrics.length > 0;
 
   $('codex-badge').hidden = !model.codexSyncing;
+  $('codex-badge').classList.toggle('syncing', model.codexSyncing);
+  $('codex-badge').textContent = model.codexSyncing ? '更新中…' : '';
   $('account').hidden = !model.account;
   $('email').textContent = model.account?.masked_email || 'Codex 账号';
   $('email').title = $('email').textContent;
@@ -134,7 +155,16 @@ function renderMetrics(metrics) {
 function renderAntigravity(model) {
   const section = $('antigravity-section');
   section.hidden = !model.showAntigravity;
-  if (!model.showAntigravity) return;
+  if (!model.showAntigravity) {
+    agyKey = undefined;
+    $('agy-metrics').replaceChildren();
+    $('agy-tag').textContent = $('agy-tag').title = '';
+    $('agy-badge').hidden = true;
+    $('agy-badge').classList.remove('syncing');
+    $('agy-empty-copy').textContent = '';
+    $('agy-badge').textContent = $('agy-source').textContent = $('agy-notice-text').textContent = '';
+    return;
+  }
 
   const agy = model.antigravity;
   const rows = model.antigravityMetrics;
@@ -143,29 +173,14 @@ function renderAntigravity(model) {
   $('agy-tag').title = agy.account_label || 'Antigravity CLI';
 
   const badge = $('agy-badge');
-  if (agy.syncing) {
-    badge.textContent = '更新中…';
-    badge.className = 'status-pill syncing';
-    badge.hidden = false;
-  } else if (agy.state === 'stale' && hasRows) {
-    badge.textContent = '上次记录';
-    badge.className = 'status-pill';
-    badge.hidden = false;
-  } else if (agy.availability === 'logging_in') {
-    badge.textContent = '登录中…';
-    badge.className = 'status-pill syncing';
-    badge.hidden = false;
-  } else if (['not_logged_in', 'reauth_required'].includes(agy.availability)) {
-    badge.textContent = '需登录';
-    badge.className = 'status-pill';
-    badge.hidden = false;
-  } else {
-    badge.hidden = true;
-  }
+  badge.textContent = model.antigravityBadge;
+  badge.className = agy.syncing || model.antigravityLoggingIn ? 'status-pill syncing' : 'status-pill';
+  badge.hidden = !model.antigravityBadge;
 
-  const showNotice = Boolean(agy.message && hasRows);
-  $('agy-notice').hidden = !showNotice;
-  $('agy-notice-text').textContent = showNotice ? agy.message : '';
+  const notice = agy.unverified_preview ? '历史额度可能属于其他账号。'
+    : agy.message || (agy.state === 'stale' ? '暂时无法更新，当前显示上次成功数据。' : '');
+  $('agy-notice').hidden = !hasRows || agy.syncing || !notice;
+  $('agy-notice-text').textContent = $('agy-notice').hidden ? '' : notice;
 
   const key = JSON.stringify(rows);
   if (key !== agyKey) {
@@ -189,7 +204,10 @@ function renderAntigravity(model) {
     $('agy-redetect-btn').hidden = !needsRedetect;
   }
 
-  const agyFoot = hasRows ? [sources[agy.summary?.source_type] || 'CLI', lastSuccess(agy.summary)].filter(Boolean).join(' · ') : '';
+  const recorded = agy.summary?.last_success_at;
+  const time = agy.unverified_preview && Number.isFinite(Date.parse(recorded))
+    ? '记录时间 ' + new Date(recorded).toLocaleString('zh-CN') : lastSuccess(agy.summary);
+  const agyFoot = hasRows ? [sources[agy.summary?.source_type] || 'CLI', time].join(' · ') : '';
   $('agy-source').textContent = agyFoot;
   $('agy-source').hidden = !agyFoot;
 }
@@ -371,6 +389,9 @@ async function readStatus(swr = false) {
       next.log_tail ??= status?.log_tail;
       pendingRead = true;
     }
+    if (!next.healthy && status?.provider_prefs?.antigravity) {
+      next.provider_prefs = { ...next.provider_prefs, antigravity: status.provider_prefs.antigravity };
+    }
     if (!next.healthy && status?.dashboard) {
       const keepCodex = next.access_enabled !== false
         && next.account?.account_id
@@ -413,6 +434,7 @@ async function poll() {
       || previousUpdate?.checked_at !== boot.update?.checked_at
       || previousUpdate?.error !== boot.update?.error)) clearUpdateNotice();
     renderUpdate();
+    if (boot.phase !== 'ready') render();
     if (!boot.visible && $('confirm-dialog').open) $('confirm-dialog').close();
     if (!boot.visible || document.hidden) {
       lastShow = -Infinity;
@@ -423,7 +445,7 @@ async function poll() {
       if (!wasVisible) pendingSwr = pendingRead = true;
       if (pendingSwr) lastShow = Date.now();
       if (pendingRead || (!reading && Date.now() >= nextRead)) void readStatus();
-    } else render();
+    }
     if (boot.open_qr) navigate('qr');
     document.querySelectorAll('[data-reset]').forEach(el => {
       const text = resetRemaining(el.dataset.reset) || '';
@@ -465,7 +487,9 @@ async function refresh() {
     }
     if (result.refresh_requests) {
       feedback(tracker.begin(result.refresh_requests));
-      if (result.dashboard) {
+      // The public refresh response intentionally omits previews. Re-read the local
+      // panel immediately instead of briefly replacing history with an empty card.
+      if (result.dashboard && !status?.dashboard?.providers?.antigravity?.unverified_preview) {
         status = { ...status, dashboard: result.dashboard, healthy: true };
         render();
         settleRefresh();
@@ -493,6 +517,21 @@ async function perform(action, payload) {
   try {
     const result = await request(action, payload);
     if (result.ok === false && action !== 'antigravity_redetect') throw new Error(result.message || '操作未成功');
+    if (action === 'antigravity_settings') {
+      const prefs = result.provider_prefs?.antigravity ?? { ...viewModel(status).antigravityPrefs, ...payload };
+      const provider = prefs.enabled === false ? null : result.provider ?? null;
+      setAntigravity(provider, { ...status?.provider_prefs, ...result.provider_prefs, antigravity: prefs });
+      render();
+    }
+    if (action === 'antigravity_redetect' && result.provider) {
+      const provider = result.provider.enabled === false ? null : result.provider;
+      setAntigravity(provider);
+      render();
+    }
+    if (action === 'antigravity_login') {
+      discardPreview();
+      render();
+    }
     if (action === 'logout') {
       // Logout only disconnects Codex; preserve Antigravity provider state intact.
       const prevDash = status?.dashboard || {};

@@ -359,6 +359,47 @@ def test_visual_evidence_matches_selected_two_window_layout(panel):
     panel.screenshot(path=str(outputs / "compact.png"))
 
 
+def test_cold_panel_marks_unverified_history_then_verified_stale_and_keeps_expired_value(panel):
+    panel.clock.install()
+    panel.add_init_script("""
+      window.payload.dashboard.providers = {antigravity: {
+        enabled: true, availability: 'detecting', unverified_preview: true, syncing: true, state: 'stale',
+        account_label: 'past****@example.test', summary: {last_success_at: new Date().toISOString()},
+        groups: [{group_id:'gemini', metrics:[{
+          metric_type:'session', label:'Gemini · 5h', remaining_pct:12, reset_at:new Date(Date.now()+500).toISOString()
+        }]}]
+      }};
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    badge = panel.locator("#agy-badge")
+    assert badge.inner_text() == "历史记录 · 正在确认账号"
+    assert panel.locator("#agy-tag").inner_text() == "CLI"
+    assert "past****" not in panel.locator("#antigravity-section").inner_html()
+    assert panel.locator("#agy-metrics .metric-value").text_content() == "12%"
+    assert panel.evaluate("document.getElementById('agy-badge').getBoundingClientRect().right <= innerWidth")
+    panel.evaluate("Object.assign(payload.dashboard.providers.antigravity, {availability:'probe_failed', syncing:false})")
+    panel.clock.run_for(1100)
+    assert badge.inner_text() == "历史记录 · 暂未确认账号"
+    assert panel.locator("#agy-notice").is_visible()
+    assert panel.locator("#agy-metrics .metric-reset").inner_text() == "等待更新"
+    assert panel.locator("#agy-metrics .metric-value").text_content() == "12%"
+    assert "past****" not in panel.locator("#antigravity-section").inner_html()
+    panel.evaluate("""Object.assign(payload.dashboard.providers.antigravity,
+        {availability:'available', unverified_preview:false, syncing:true})""")
+    panel.clock.run_for(15100)
+    assert badge.inner_text() == "上次数据 · 更新中…"
+    assert panel.locator("#agy-tag").text_content() == "past****@example.test"
+    panel.evaluate("Object.assign(payload.dashboard.providers.antigravity, {syncing:false, message:'离线，显示上次数据。'})")
+    panel.clock.run_for(1100)
+    assert badge.inner_text() == "上次记录"
+    assert "离线" in panel.locator("#agy-notice").inner_text()
+    panel.evaluate("Object.assign(payload.dashboard.providers.antigravity, {enabled:false, availability:'disabled'})")
+    panel.clock.run_for(15100)
+    assert panel.locator("#antigravity-section").is_hidden()
+    assert "past****" not in panel.locator("#antigravity-section").inner_html()
+    assert panel.locator("#agy-metrics .metric").count() == 0
+
+
 def test_dual_provider_antigravity_renders_four_rows_and_survives_codex_logout(panel):
     panel.set_viewport_size({"width": 356, "height": 600})
     panel.add_init_script("""
@@ -480,6 +521,8 @@ def test_backend_outage_preserves_antigravity_even_when_codex_is_logged_out(pane
     assert "后端暂未响应" in panel.locator("#notice").inner_text()
     assert panel.locator("#antigravity-section").is_visible()
     assert panel.locator("#agy-metrics .metric").count() == 1
+    assert panel.locator("#agy-badge").inner_text() == "上次记录"
+    assert "上次成功数据" in panel.locator("#agy-notice").inner_text()
 
 
 def test_disabled_antigravity_disables_redetect_button(panel):
@@ -561,3 +604,151 @@ def test_fast_poll_without_cards_slows_then_returns_to_idle(panel, source):
     assert panel.evaluate("calls.filter(c => c[1] === 'status').length") == 16
     panel.clock.run_for(14000)
     assert panel.evaluate("calls.filter(c => c[1] === 'status').length") == 16
+
+
+def open_syncing_panel(panel, preview=False):
+    panel.clock.install()
+    panel.add_init_script("""
+      payload.provider_prefs = {antigravity:{enabled:true, refresh_mode:'10m'}};
+      payload.dashboard.providers = {codex:{syncing:true}, antigravity:{
+        enabled:true, availability:'available', state:'ready', syncing:true,
+        account_label:'old****@example.test', summary:{last_success_at:'bad-date'},
+        groups:[{metrics:[{metric_type:'session', label:'Gemini', remaining_pct:63}]}]
+      }};
+      if (%s) Object.assign(payload.dashboard.providers.antigravity,
+        {availability:'detecting', unverified_preview:true});
+    """ % json.dumps(preview))
+    panel.goto("http://tokenbi.test/index.html")
+    assert panel.locator("#agy-metrics .metric-value").text_content() == "63%"
+
+
+def assert_agy_cleared(panel):
+    assert panel.locator("#antigravity-section").is_hidden()
+    assert not panel.locator("#agy-metrics .metric").count()
+    assert panel.locator("#agy-tag").text_content() == ""
+    assert panel.locator("#agy-tag").get_attribute("title") == ""
+    assert not panel.locator("#agy-badge.syncing").count()
+    assert panel.locator("#agy-badge").text_content() == ""
+
+
+@pytest.mark.parametrize("failure", ["unhealthy", "throw"])
+def test_disable_before_old_status_and_disconnect(panel, failure):
+    open_syncing_panel(panel)
+    panel.evaluate("""failure => {
+      const invoke = __TAURI__.core.invoke;
+      __TAURI__.core.invoke = async (cmd,args) => {
+        if (args?.action === 'antigravity_settings') return {
+          ok:true, provider_prefs:{antigravity:{enabled:false, refresh_mode:'manual'}},
+          provider:{enabled:false, availability:'disabled'}
+        };
+        if (args?.action === 'status') {
+          if (!window.release) return new Promise(resolve => window.release = () => resolve(payload));
+          window.failedRead = true;
+          if (failure === 'throw') throw new Error('offline');
+          return {healthy:false, provider_prefs:payload.provider_prefs, dashboard:null};
+        }
+        return invoke(cmd,args);
+      };
+    }""", failure)
+    panel.clock.run_for(1100)
+    assert panel.evaluate("typeof release === 'function'")
+    panel.evaluate("document.getElementById('agy-enabled-toggle').click()")
+    assert_agy_cleared(panel)
+    assert panel.locator("#agy-refresh-mode").input_value() == "manual"
+    assert not panel.locator("#agy-enabled-toggle").is_checked()
+    panel.evaluate("release()")
+    panel.wait_for_function("window.failedRead")
+    assert_agy_cleared(panel)
+    assert not panel.locator("#agy-enabled-toggle").is_checked()
+
+
+def test_settings_apply_verified_provider_before_next_read(panel):
+    open_syncing_panel(panel, preview=True)
+    panel.evaluate("""() => {
+      const invoke = __TAURI__.core.invoke;
+      __TAURI__.core.invoke = async (cmd,args) => {
+        if (args?.action === 'antigravity_settings') return {
+          ok:true, provider_prefs:{antigravity:{enabled:true, refresh_mode:'5m'}},
+          provider:{enabled:true, availability:'available', account_label:'new****@example.test',
+            groups:[{metrics:[{metric_type:'session', remaining_pct:35}]}]}
+        };
+        if (args?.action === 'status') return new Promise(() => {});
+        return invoke(cmd,args);
+      };
+      const mode = document.getElementById('agy-refresh-mode');
+      mode.value = '5m';
+      mode.dispatchEvent(new Event('change'));
+    }""")
+    assert panel.locator("#agy-tag").text_content() == "new****@example.test"
+    assert panel.locator("#agy-metrics .metric-value").text_content() == "35%"
+
+
+@pytest.mark.parametrize("phase", ["starting", "error", "ready"])
+def test_invalid_preview_date_and_disconnect(panel, phase):
+    open_syncing_panel(panel, preview=True)
+    assert "等待首次同步" in panel.locator("#agy-source").text_content()
+    panel.evaluate("""phase => {
+      window.phase = phase;
+      if (phase === 'ready') window.payload = {healthy:false};
+    }""", phase)
+    panel.clock.run_for(2100)
+    assert_agy_cleared(panel)
+
+
+@pytest.mark.parametrize("phase", ["starting", "error"])
+def test_restart_stops_sync_until_fresh_read(panel, phase):
+    open_syncing_panel(panel)
+    assert panel.locator("#agy-badge").inner_text() == "更新中…"
+    panel.evaluate("""() => {
+      const invoke = __TAURI__.core.invoke;
+      __TAURI__.core.invoke = (cmd,args) => {
+        if (args?.action === 'status') return new Promise(resolve => window.oldRead = () => resolve(payload));
+        if (args?.action === 'status_swr') return new Promise(resolve => window.resumeRead = () => resolve(payload));
+        return invoke(cmd,args);
+      };
+    }""")
+    panel.clock.run_for(1100)
+    assert panel.evaluate("typeof oldRead === 'function'")
+    panel.evaluate("phase => window.phase = phase", phase)
+    panel.clock.run_for(2100)
+    assert panel.locator("#agy-badge").inner_text() == "上次记录"
+    assert not panel.locator("#agy-badge.syncing,#codex-badge.syncing").count()
+    assert panel.locator("#agy-metrics .metric-value").text_content() == "63%"
+    panel.evaluate("window.phase = 'ready'")
+    panel.clock.run_for(2100)
+    panel.evaluate("oldRead()")
+    assert panel.locator("#agy-badge").inner_text() == "上次记录"
+    panel.evaluate("resumeRead()")
+    assert panel.locator("#agy-badge").inner_text() == "更新中…"
+
+
+@pytest.mark.parametrize("availability", ["not_logged_in", "probe_failed"])
+def test_redetect_revocation_survives_immediate_disconnect(panel, availability):
+    open_syncing_panel(panel)
+    panel.evaluate("""availability => {
+      const invoke = __TAURI__.core.invoke;
+      __TAURI__.core.invoke = async (cmd, args) => {
+        if (args?.action === 'antigravity_redetect') {
+          window.payload = {
+            healthy: false, dashboard: null,
+            provider_prefs: { antigravity: { enabled: true, refresh_mode: '10m' } },
+          };
+          return {
+            ok: false, detected: false, synced: false, message: '请重新登录',
+            provider: {
+              enabled: true, availability, state: 'reauth_required',
+              account_label: null, groups: [],
+            },
+          };
+        }
+        if (args?.action === 'status') {
+          window.failedRead = true;
+          return payload;
+        }
+        return invoke(cmd, args);
+      };
+    }""", availability)
+    panel.locator("#settings-button").click()
+    panel.locator("#settings-agy-redetect").click()
+    panel.wait_for_function("window.failedRead")
+    assert_agy_cleared(panel)

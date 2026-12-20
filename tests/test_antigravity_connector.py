@@ -113,7 +113,7 @@ def test_version_and_oauth_use_isolated_subprocess(tmp_path, monkeypatch, caplog
     process.communicate.assert_called_with(timeout=2)
 
 
-@pytest.mark.parametrize("version", ["1.5.21", "v1.4.99", "unknown"])
+@pytest.mark.parametrize("version", ["1.5.21", "v1.4.99"])
 def test_unsupported_version(monkeypatch, version):
     connector = agy.AntigravityConnector()
     monkeypatch.setattr(connector, "_run", lambda *args: version)
@@ -123,14 +123,46 @@ def test_unsupported_version(monkeypatch, version):
 
 @pytest.mark.parametrize("line,expected", [
     ("Not signed in.", "not_logged_in"),
+    ("You are not logged in. Run agy login to sign in.", "not_logged_in"),
     ("Signed in as robot@example.test (API Key).", "api_key"),
     ("Using API_KEY.", "api_key"),
-    ("Signed in as robot@example.test (unknown).", "not_logged_in"),
+    ("Using Gemini API key.", "api_key"),
+    ("Signed in with an API key.", "api_key"),
 ])
 def test_non_oauth_never_binds_an_identity(monkeypatch, line, expected):
     connector = agy.AntigravityConnector()
     monkeypatch.setattr(connector, "_run", lambda *args: line)
     assert connector.check_login_status() == agy.LoginStatus(expected)
+
+
+@pytest.mark.parametrize("line", [
+    "", "unknown", "Signed in as robot@example.test (unknown).",
+    "Signed in as robo****@example.test (Google OAuth).", "API Key mode is not enabled.",
+    "Signed in as one@example.test (Google OAuth).\nSigned in as two@example.test (Google OAuth).",
+])
+def test_unknown_status_is_inconclusive_never_signed_out(monkeypatch, line):
+    connector = agy.AntigravityConnector()
+    monkeypatch.setattr(connector, "_run", lambda *args: line)
+    for probe in (connector.check_version, connector.check_login_status):
+        with pytest.raises(AnalyticsPageChangedError) as error:
+            probe()
+        assert "example.test" not in str(error.value)
+
+
+def test_nonzero_status_distinguishes_logout_from_login_hint(monkeypatch):
+    connector = agy.AntigravityConnector()
+    process = Mock(returncode=1)
+    process.communicate.side_effect = [
+        (b"", b"Not signed in."),
+        (b"", b"401: could not check account. Run agy login."),
+        (b"", b"network unavailable"),
+    ]
+    monkeypatch.setattr(connector, "_spawn", Mock(return_value=process))
+    assert connector.check_login_status() == agy.LoginStatus("not_logged_in")
+    with pytest.raises(SessionExpiredError):
+        connector.check_login_status()
+    with pytest.raises(ConnectorNetworkError):
+        connector.check_login_status()
 
 
 def test_timeout_kills_group_and_reaps_child(monkeypatch):

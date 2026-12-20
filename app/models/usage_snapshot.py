@@ -69,6 +69,7 @@ class ProviderSnapshot(BaseModel):
     state: PageState = PageState.EMPTY
     availability: str = "available"
     enabled: bool = True
+    unverified_preview: bool = False
     syncing: bool = False
     attempt_id: Optional[str] = None
     attempt_status: Optional[Literal["running", "success", "failed"]] = None

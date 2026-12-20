@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -21,6 +22,19 @@ from app.container import ServiceContainer
 from app.main import create_app
 from app.models.account import identity_key
 from app.services.antigravity_connector import AntigravityConnector, LoginStatus, parse_usage
+
+
+@pytest.fixture
+def wait_release():
+    timed_out = threading.Event()
+
+    def wait(event, timeout=3):
+        if not event.wait(timeout):
+            timed_out.set()
+            raise TimeoutError("worker was not released")
+
+    yield wait
+    assert not timed_out.is_set(), "worker was not released before timeout"
 
 
 @pytest.fixture

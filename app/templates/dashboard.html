@@ -49,7 +49,9 @@
     {% set agy_provider = dashboard.providers.get('antigravity') if dashboard.providers else none %}
     {% set show_agy = agy_provider is not none and agy_provider.enabled and agy_provider.availability not in ['disabled', 'not_installed'] %}
     {% set has_codex = dashboard.metrics|length > 0 %}
-    {% set has_agy_metrics = show_agy and agy_provider.groups|length > 0 %}
+    {% set agy_verified = show_agy and agy_provider.availability == 'available' and not agy_provider.unverified_preview %}
+    {% set has_agy_metrics = agy_verified and agy_provider.groups|length > 0 %}
+    {% set agy_stale = has_agy_metrics and agy_provider.state == 'stale' %}
     {% set visible_provider_count = (1 if (has_codex or not show_agy) else 0) + (1 if show_agy else 0) %}
 
     <div class="dashboard-shell">
@@ -173,10 +175,11 @@
                       <img src="{{ url_for('static', path='img/provider-antigravity.png') }}" width="18" height="18" alt="" />
                     </span>
                     <h2 class="provider-name">Antigravity</h2>
-                    <span class="provider-tag" data-provider-tag="antigravity">{{ agy_provider.account_label or 'CLI' }}</span>
+                    <span class="provider-tag" data-provider-tag="antigravity">{{ (agy_verified and agy_provider.account_label) or 'CLI' }}</span>
                   </div>
-                  <span class="provider-badge{% if agy_provider.syncing %} syncing{% endif %}" data-provider-badge="antigravity" {% if not agy_provider.syncing and agy_provider.state != 'stale' %}hidden{% endif %}>
-                    {{ '更新中…' if agy_provider.syncing else ('上次记录' if agy_provider.state == 'stale' else '') }}
+                  <span class="provider-badge{% if agy_provider.syncing %} syncing{% endif %}" data-provider-badge="antigravity" {% if not agy_provider.syncing and not agy_stale %}hidden{% endif %}>
+                    {% if agy_stale %}{{ '上次数据 · 更新中…' if agy_provider.syncing else '上次记录' }}
+                    {% elif agy_provider.syncing %}更新中…{% endif %}
                   </span>
                 </div>
                 <div class="quota-group-card" data-provider-body="antigravity">
@@ -224,7 +227,7 @@
     </div>
 
     <div class="toast" data-toast role="status" aria-live="polite"></div>
-    <script src="{{ url_for('static', path='js/refresh.js') }}?v=20261217-swr"></script>
-    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261217-swr"></script>
+    <script src="{{ url_for('static', path='js/refresh.js') }}?v=20261220-agy-cache"></script>
+    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261220-agy-cache"></script>
   </body>
 </html>

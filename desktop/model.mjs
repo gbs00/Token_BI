@@ -44,6 +44,7 @@ export function tone(value) {
 export function resetRemaining(resetAt, now = Date.now()) {
   const target = Date.parse(resetAt);
   if (!Number.isFinite(target)) return null;
+  if (target <= now) return '等待更新';
   if (target - now <= 60000) return '即将重置';
   const minutes = Math.floor((target - now) / 60000);
   const days = Math.floor(minutes / 1440), hours = Math.floor(minutes % 1440 / 60), remainder = minutes % 60;
@@ -88,7 +89,7 @@ export function availabilityLabel(availability, cliVersion) {
   const map = {
     available: ver ? `${ver} · 已连接` : '已连接',
     detecting: '检测中…',
-    probe_failed: '检测超时，请重试',
+    probe_failed: '暂未确认账号，请重试',
     logging_in: '等待浏览器完成登录…',
     not_installed: '未检测到 agy CLI',
     unsupported_version: ver ? `${ver}（需 ≥ 1.5.22）` : '版本过低（需 ≥ 1.5.22）',
@@ -135,17 +136,44 @@ export function updateModel(update = {}) {
   };
 }
 
+function panelAntigravity(status) {
+  const provider = status?.dashboard?.providers?.antigravity;
+  if (!provider || provider.enabled === false || status.provider_prefs?.antigravity?.enabled === false) return null;
+  if (status.healthy === false) {
+    if (provider.unverified_preview || provider.availability !== 'available') return null;
+    return { ...provider, syncing: false, state: 'stale', message: provider.groups?.length
+      ? '本地服务暂不可用，当前显示上次成功数据。' : '本地服务暂不可用。' };
+  }
+  if (provider.availability === 'available' && !provider.unverified_preview) {
+    return provider;
+  }
+  const preview = provider.unverified_preview && ['detecting', 'probe_failed'].includes(provider.availability);
+  return { ...provider, account_label: null, groups: preview ? provider.groups : [] };
+}
+
+function antigravityBadge(provider, hasRows) {
+  if (!provider) return '';
+  if (provider.unverified_preview && hasRows) {
+    return provider.availability === 'detecting' ? '历史记录 · 正在确认账号' : '历史记录 · 暂未确认账号';
+  }
+  if (provider.state === 'stale' && hasRows) return provider.syncing ? '上次数据 · 更新中…' : '上次记录';
+  if (provider.syncing) return '更新中…';
+  if (provider.availability === 'logging_in') return '登录中…';
+  if (['not_logged_in', 'reauth_required'].includes(provider.availability)) return '需登录';
+  return '';
+}
+
 export function viewModel(status) {
   const payload = status?.dashboard;
   const allowed = status?.access_enabled !== false;
   const account = allowed ? (payload ? payload.account : status?.account) : null;
   const metrics = allowed ? visibleMetrics(payload?.metrics) : [];
-  const rawAgy = payload?.providers?.antigravity || null;
+  const rawAgy = panelAntigravity(status);
   const agyPrefs = status?.provider_prefs?.antigravity || (rawAgy
     ? { enabled: rawAgy.enabled !== false, refresh_mode: rawAgy.refresh_mode || '10m' }
     : { enabled: false, refresh_mode: '10m' });
   const showAntigravity = Boolean(
-    rawAgy && rawAgy.enabled !== false && !['disabled', 'not_installed'].includes(rawAgy.availability),
+    rawAgy && agyPrefs.enabled && rawAgy.enabled !== false && !['disabled', 'not_installed'].includes(rawAgy.availability),
   );
   const antigravityMetrics = showAntigravity ? providerMetrics(rawAgy) : [];
   return {
@@ -153,15 +181,16 @@ export function viewModel(status) {
     metrics,
     resetCredits: allowed && account ? payload?.reset_credits : null,
     summary: payload?.summary || {},
-    state: payload?.state || 'empty',
-    message: payload?.message || '',
+    state: status?.healthy === false && metrics.length ? 'stale' : payload?.state || 'empty',
+    message: status?.healthy === false ? '' : payload?.message || '',
     authenticated: Boolean(allowed && account?.status === 'active'),
-    codexSyncing: Boolean(allowed && payload?.providers?.codex?.syncing),
+    codexSyncing: Boolean(status?.healthy !== false && allowed && payload?.providers?.codex?.syncing),
     antigravityLoggingIn: Boolean(rawAgy?.enabled !== false && rawAgy?.availability === 'logging_in' && rawAgy.state !== 'error'),
     antigravity: rawAgy,
     antigravityPrefs: agyPrefs,
     showAntigravity,
     antigravityMetrics,
+    antigravityBadge: antigravityBadge(rawAgy, antigravityMetrics.length > 0),
     antigravitySyncing: Boolean(rawAgy?.enabled !== false && rawAgy?.syncing),
   };
 }

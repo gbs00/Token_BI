@@ -604,33 +604,37 @@ def test_pairing_keeps_qr_and_url_in_same_snapshot_and_stays_local(monkeypatch):
         worker.join(1)
 
 
-def test_parallel_auto_start_and_login_cannot_spawn_concurrently(monkeypatch):
+def test_parallel_auto_start_and_login_cannot_spawn_concurrently(wait_release, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     calls = []
     def start():
         calls.append(1)
         entered.set()
-        assert release.wait(2)
+        wait_release(release, timeout=2)
         return True, "ready"
     monkeypatch.setattr(control_panel, "_start_main_server_locked", start)
     first = threading.Thread(target=control_panel._start_main_server_process)
     second = threading.Thread(target=control_panel._start_main_server_process)
     first.start()
-    assert entered.wait(1)
-    second.start()
-    assert calls == [1]
-    release.set()
-    first.join(2)
-    second.join(2)
+    try:
+        assert entered.wait(1)
+        second.start()
+        assert calls == [1]
+    finally:
+        release.set()
+        first.join(2)
+        if second.ident is not None:
+            second.join(2)
+        assert not first.is_alive() and not second.is_alive()
     assert calls == [1, 1]
 
 
-def test_quit_waits_for_inflight_start_before_stopping(monkeypatch):
+def test_quit_waits_for_inflight_start_before_stopping(wait_release, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     calls = []
     def start():
         entered.set()
-        assert release.wait(2)
+        wait_release(release, timeout=2)
         calls.append("pid_written")
         return True, "ready"
     monkeypatch.setattr(control_panel, "_start_main_server_locked", start)
@@ -638,12 +642,16 @@ def test_quit_waits_for_inflight_start_before_stopping(monkeypatch):
     first = threading.Thread(target=control_panel._start_main_server_process)
     second = threading.Thread(target=control_panel._stop_main_server_process)
     first.start()
-    assert entered.wait(1)
-    second.start()
-    assert calls == []
-    release.set()
-    first.join(2)
-    second.join(2)
+    try:
+        assert entered.wait(1)
+        second.start()
+        assert calls == []
+    finally:
+        release.set()
+        first.join(2)
+        if second.ident is not None:
+            second.join(2)
+        assert not first.is_alive() and not second.is_alive()
     assert calls == ["pid_written", "stop"]
 
 

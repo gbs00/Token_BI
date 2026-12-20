@@ -76,6 +76,7 @@
   function formatRelativeDuration(targetDate) {
     if (!targetDate || isNaN(targetDate.getTime())) return "";
     var deltaMs = targetDate.getTime() - Date.now();
+    if (deltaMs <= 0) return "等待更新";
     if (deltaMs <= 60000) return "即将重置";
     var totalMinutes = Math.floor(deltaMs / 60000);
     var days = Math.floor(totalMinutes / 1440);
@@ -362,7 +363,7 @@
     var badge = article.querySelector("[data-provider-badge]");
     if (badge.textContent !== cfg.badge) badge.textContent = cfg.badge;
     badge.hidden = !cfg.badge;
-    badge.className = "provider-badge" + (cfg.badge === "更新中…" ? " syncing" : "");
+    badge.className = "provider-badge" + (cfg.syncing ? " syncing" : "");
   }
 
   function renderProviders(payload, codexSyncing, waitingForCodex) {
@@ -372,13 +373,15 @@
     var codexRows = normalizeCodexMetrics(payload.metrics || []);
     var agy = payload.providers && payload.providers.antigravity ? payload.providers.antigravity : null;
     var showAgy = Boolean(agy && agy.enabled !== false && agy.availability !== "disabled" && agy.availability !== "not_installed");
-    var agyRows = showAgy ? flattenProviderGroups(agy) : [];
+    var verified = showAgy && agy.availability === "available" && !agy.unverified_preview;
+    var agyRows = verified ? flattenProviderGroups(agy) : [];
 
     var cards = [];
     if (codexRows.length > 0 || codexSyncing || showAgy) {
       cards.push({
         id: "codex",
         name: "Codex",
+        syncing: codexSyncing,
         tag: payload.account && payload.account.masked_email ? payload.account.masked_email : waitingForCodex ? "同步中" : "未连接",
         badge: codexSyncing ? "更新中…" : payload.state === "stale" && codexRows.length ? "上次记录" : "",
         rows: codexRows,
@@ -387,11 +390,13 @@
       });
     }
     if (showAgy) {
-      var agyBadge = agy.syncing ? "更新中…" : (agy.state === "stale" && agyRows.length ? "上次记录" : "");
+      var stale = agy.state === "stale" && agyRows.length > 0;
+      var agyBadge = stale ? (agy.syncing ? "上次数据 · 更新中…" : "上次记录") : (agy.syncing ? "更新中…" : "");
       cards.push({
         id: "antigravity",
         name: "Antigravity",
-        tag: agy.account_label || "CLI",
+        tag: (verified && agy.account_label) || "CLI",
+        syncing: agy.syncing,
         badge: agyBadge,
         rows: agyRows,
         resetsText: "",
@@ -715,6 +720,19 @@
   }
 
   function handleFetchError(forceRefresh) {
+    pollingFast = false;
+    var cards = document.querySelectorAll("[data-provider-card]");
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (card.querySelector("[data-provider-badge].syncing")) {
+        updateBadge(card, { syncing: false, badge: card.querySelector("[data-metric-key]") ? "上次记录" : "" });
+      }
+    }
+    var toast = document.querySelector("[data-toast]");
+    if (toast && (toast.textContent === "正在更新额度…" || toast.textContent === "正在同步，请稍候")) {
+      toast.className = "toast";
+      toast.textContent = "";
+    }
     setMessageBanner("连接中断，Token BI 会自动重试并保留上次成功数据。");
     var sourceDot = document.querySelector("[data-source-dot]");
     var sourceDetail = document.querySelector("[data-source-detail]");

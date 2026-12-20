@@ -71,6 +71,7 @@ class ServiceContainer:
 
     def get_aggregated_dashboard(
         self, account_id: Optional[str] = None, viewer: Optional[str] = None, trigger_swr: bool = False,
+        *, include_unverified_preview: bool = False,
     ) -> DashboardPayload:
         agy = self.antigravity_sync_coordinator
         if viewer in {"panel", "dashboard"}:
@@ -92,7 +93,10 @@ class ServiceContainer:
             ])] if payload.metrics else [],
         )
         return payload.model_copy(update={"providers": {
-            "codex": codex, "antigravity": agy.get_snapshot(trigger_swr=trigger_swr),
+            "codex": codex,
+            "antigravity": agy.get_snapshot(
+                trigger_swr=trigger_swr, include_unverified_preview=include_unverified_preview,
+            ),
         }})
 
     def startup(self) -> None:

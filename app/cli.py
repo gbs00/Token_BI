@@ -28,14 +28,16 @@ def run_main_server(fastapi_app, host: str, port: int) -> None:
             # IPv6 不可用时交还给 Uvicorn 执行原有 IPv4 启动和错误报告。
             pass
         else:
-            config = uvicorn.Config(fastapi_app, host=host, port=port, loop="asyncio", access_log=False)
+            config = uvicorn.Config(
+                fastapi_app, host=host, port=port, loop="asyncio", access_log=False, proxy_headers=False,
+            )
             try:
                 uvicorn.Server(config).run(sockets=[listener])
             finally:
                 listener.close()
             return
 
-    uvicorn.run(fastapi_app, host=host, port=port, loop="asyncio", access_log=False)
+    uvicorn.run(fastapi_app, host=host, port=port, loop="asyncio", access_log=False, proxy_headers=False)
 
 
 def build_parser() -> argparse.ArgumentParser:

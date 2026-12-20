@@ -194,6 +194,7 @@ def test_dashboard_api_filters_unknown_windows_and_normalizes_quota_labels(app) 
 
 def test_dashboard_renders_both_codex_and_antigravity_with_official_assets(app) -> None:
     _write_active_account_with_snapshot(app, "acc_real", "8754****@qq.com", 93, 83)
+    now = datetime.now(timezone.utc)
     agy = ProviderSnapshot(
         provider_id="antigravity",
         label="Antigravity",
@@ -202,7 +203,9 @@ def test_dashboard_renders_both_codex_and_antigravity_with_official_assets(app) 
         enabled=True,
         account_label="demo****@example.com",
         cli_version="1.5.30",
-        summary=DashboardSummary(source_type="cli", source_detail="agy_usage_json"),
+        summary=DashboardSummary(
+            source_type="cli", source_detail="agy_usage_json", updated_at=now, last_success_at=now,
+        ),
         groups=[
             QuotaGroup(
                 group_id="gemini",

@@ -22,7 +22,10 @@ struct Reading {
 impl Reading {
     fn antigravity_gemini(dashboard: &Value) -> (Option<u8>, &'static str, bool) {
         let agy = &dashboard["providers"]["antigravity"];
-        if agy["enabled"] == false || agy["availability"] != "available" {
+        if agy["enabled"] == false
+            || agy["availability"] != "available"
+            || agy["unverified_preview"] == true
+        {
             return (None, "", false);
         }
         let Some(groups) = agy["groups"].as_array() else {
@@ -414,6 +417,73 @@ mod tests {
         let logout = state.begin();
         assert!(!state.accepts(current, &reading));
         assert!(state.accepts(logout, &Reading::default()));
+    }
+
+    #[test]
+    fn losing_verified_identity_replaces_displayed_quota_even_without_preview_flag() {
+        let mut value = status(json!([{"metric_type":"session", "remaining_pct":42}]));
+        let codex_only = Reading::from_status(&value);
+        value["dashboard"]["providers"]["antigravity"] = json!({
+            "enabled": true, "availability": "available", "state": "ready",
+            "account_label": "old****@example.test",
+            "groups": [{"group_id":"gemini", "metrics":[
+                {"metric_type":"session", "remaining_pct":97}
+            ]}]
+        });
+        let verified = Reading::from_status(&value);
+        assert!(verified.tooltip().contains("Antigravity Gemini 5h 97%"));
+        assert_eq!(verified.percent, Some(42));
+
+        for availability in ["probe_failed", "detecting"] {
+            let mut state = State::default();
+            let initial = state.begin();
+            assert!(state.accepts(initial, &verified));
+            state.displayed = Some(verified.clone());
+
+            // Keep the old account and quota in the payload without a preview flag.
+            value["dashboard"]["providers"]["antigravity"]["availability"] = json!(availability);
+            let next = Reading::from_status(&value);
+            let revision = state.begin();
+            assert!(state.accepts(revision, &next));
+            assert_eq!(next, codex_only);
+            assert_eq!(image(next.percent).rgba(), image(verified.percent).rgba());
+            let tooltip = next.tooltip();
+            assert!(tooltip.contains("5h 额度剩余 42%"));
+            assert!(!tooltip.contains("Antigravity"));
+            assert!(!tooltip.contains("97%"));
+            assert!(!tooltip.contains("old****@example.test"));
+        }
+    }
+
+    #[test]
+    fn unverified_history_never_affects_tooltip_or_codex_ring() {
+        let mut status = json!({
+            "healthy": true,
+            "dashboard": {
+                "account": {"status": "active"},
+                "state": "ready",
+                "metrics": [{"metric_type": "session", "remaining_pct": 42}]
+            }
+        });
+        let codex_only = Reading::from_status(&status);
+        for availability in ["detecting", "probe_failed", "available"] {
+            status["dashboard"]["providers"]["antigravity"] = json!({
+                "enabled": true, "availability": availability, "state": "stale",
+                "unverified_preview": true, "syncing": true,
+                "groups": [{"group_id":"gemini", "metrics":[
+                    {"metric_type":"session", "remaining_pct":97}
+                ]}]
+            });
+            let reading = Reading::from_status(&status);
+            assert_eq!(reading, codex_only);
+            assert_eq!(reading.percent, Some(42));
+            assert!(!reading.tooltip().contains("Antigravity"));
+            assert!(!reading.tooltip().contains("97%"));
+        }
+        status["access_enabled"] = json!(false);
+        let reading = Reading::from_status(&status);
+        assert_eq!(reading.percent, None);
+        assert!(!reading.tooltip().contains("Antigravity"));
     }
 
     #[test]

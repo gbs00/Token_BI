@@ -124,6 +124,38 @@ def test_normal_quota_fits_one_viewport(layout_page, width, height, mode):
         page.screenshot(path=str(output / f"{engine}-{width}x{height}-{mode}.png"))
 
 
+def test_dashboard_never_displays_preview_and_keeps_expired_quota_while_syncing(layout_page):
+    page, _ = layout_page
+    page.add_init_script("""
+      const agy = window.payload.providers.antigravity;
+      Object.assign(agy, {state:'stale', syncing:true, account_label:'past****@example.test',
+                          unverified_preview:true, availability:'detecting'});
+      agy.groups[0].metrics[0].reset_at = new Date(Date.now()-1000).toISOString();
+    """)
+    page.goto("http://tokenbi.test/dashboard")
+    card = page.locator('[data-provider-card="antigravity"]')
+    card.wait_for()
+    assert "past****" not in card.text_content() and card.locator(".quota-row").count() == 0
+    page.evaluate("payload.providers.antigravity.availability='available'")
+    page.locator("[data-refresh-link]").click()
+    page.locator('[data-refresh-link][aria-busy="false"]').wait_for()
+    assert "past****" not in card.text_content() and card.locator(".quota-row").count() == 0
+    page.evaluate("payload.providers.antigravity.unverified_preview=false")
+    page.locator("[data-refresh-link]").click()
+    card.locator(".quota-row").first.wait_for()
+    assert card.locator(".provider-badge.syncing").inner_text() == "上次数据 · 更新中…"
+    assert card.locator(".row-countdown").first.inner_text() == "等待更新"
+    assert card.locator(".row-pct").first.inner_text() == "97%"
+    page.evaluate("payload.providers.antigravity.syncing=false")
+    page.locator("[data-refresh-link]").click()
+    card.get_by_text("上次记录", exact=True).wait_for()
+    assert not card.locator(".provider-badge.syncing").count()
+    page.evaluate("payload.providers.antigravity.availability='probe_failed'")
+    page.locator("[data-refresh-link]").click()
+    card.locator(".quota-row").first.wait_for(state="detached")
+    assert "past****" not in card.text_content()
+
+
 def test_rotation_and_metric_count_changes_reflow_without_fetching_for_resize(layout_page):
     page, _ = layout_page
     page.add_init_script("window.reads=0; window.fetch=()=>{window.reads++; return Promise.resolve(new Response(JSON.stringify(window.payload)));};")

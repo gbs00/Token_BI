@@ -1,18 +1,58 @@
 from __future__ import annotations
 
 import json
-import pytest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.models.account import AccountRecord, AccountStatus
 from app.models.browser_session import BrowserSessionSnapshot, BrowserSessionState
-from app.services.usage_connectors import ConnectorNetworkError, UsageConnectorResult
+from app.services.source_errors import AnalyticsPageChangedError
+from app.services.usage_connectors import ConnectorNetworkError, ConnectorTimeoutError, UsageConnectorResult
 
 
 def local_client(app):
     return TestClient(app, client=("127.0.0.1", 54321), base_url="http://127.0.0.1")
+
+
+def _wait_for_workers(agy, codex=None):
+    # Wait for actual completion without starting another refresh or invalidating a job.
+    with agy._condition:
+        agy_done = agy._condition.wait_for(lambda: agy._job is None, timeout=5)
+    codex_done = codex is None or codex._fetch_done.wait(5)
+    assert agy_done and codex_done, f"Workers still running: {agy_done=}, {codex_done=}"
+
+
+@pytest.mark.parametrize("host", [
+    "127.0.0.1/api/v1/dashboard?", "localhost/api/v1/health#", "localhost/api/v1/dashboard/refresh?",
+    "outside.example@localhost", "localhost:bad", "localhost:65536", "localhost:",
+    "[::1]extra", "[::1", "::1", "localhost\\evil", "local host", "localhost%2f", "a..b",
+])
+def test_invalid_host_rejected_on_public_and_management_routes(app, host):
+    local = local_client(app)
+    remote = TestClient(app, client=("192.0.2.10", 54321))
+    for client, path in ((local, "/api/v1/accounts"), (remote, "/api/v1/runtime-status"),
+                         (remote, "/api/v1/dashboard"), (remote, "/api/v1/health")):
+        assert client.get(path, headers={"Host": host}).status_code == 403
+    assert remote.post("/api/v1/account-session/logout", headers={"Host": host}).status_code == 403
+    assert remote.post("/api/v1/dashboard/refresh", headers={"Host": host}).status_code == 403
+
+
+def test_route_access_after_path_normalization(app):
+    remote = TestClient(app, client=("192.0.2.10", 54321), base_url="http://localhost:8787")
+    for path in ("/api/v1/%61ccounts", "/api/v1/dashboard/../accounts", "/api/v1/runtime-status/"):
+        assert remote.get(path, headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 403
+    for path in ("/api/v1/dashboard/refresh/", "/api/v1/%64ashboard%2Frefresh"):
+        assert remote.post(path, headers={"Origin": "https://outside.example"}).status_code == 403
+        assert remote.post(path, headers={"Origin": "http://localhost:8787"}).status_code == 200
+    assert remote.get("/api/v1/%64ashboard").status_code == 200
+    local = local_client(app)
+    assert local.get("/api/v1/accounts", headers={"Host": "[::1]:8787"}).status_code == 200
+    for header in ("Host", "Origin"):
+        assert local.get("/api/v1/accounts", headers=[
+            (header, "localhost" if header == "Host" else "http://localhost"), (header, "outside.example"),
+        ]).status_code == 403
 
 
 @pytest.mark.parametrize("host", ["192.0.2.10", "::ffff:192.0.2.10", "2001:db8::10"])
@@ -643,7 +683,7 @@ def test_local_antigravity_settings_diagnostics_and_login(app, monkeypatch, agy_
     response = client.post(prefix + "/redetect").json()
     assert response["ok"] and response["detected"] and response["synced"]
     assert response["provider"]["cli_version"] == "1.5.22"
-    assert agy_stub.check_login_status.call_count == 2
+    assert agy_stub.check_login_status.call_count == 3
     diagnostics = client.get("/api/v1/diagnostics").json()["items"]
     item = next(item for item in diagnostics if item["code"] == "antigravity_cli_available")
     assert item["severity"] == "ok" and item["cli_version"] == "1.5.22"
@@ -652,9 +692,209 @@ def test_local_antigravity_settings_diagnostics_and_login(app, monkeypatch, agy_
     assert not client.post(prefix + "/login").json()["ok"]
 
 
-def test_runtime_swr_immediately_returns_cached_groups_while_fetching(app, agy_stub, monkeypatch):
+def test_management_provider_whitelist_matches_dashboard(app, monkeypatch, agy_stub):
+    from app.models.usage_snapshot import ProviderSnapshot
+
+    class ExtendedProvider(ProviderSnapshot):
+        internal_field: str = "private"
+
+    coordinator = app.state.container.antigravity_sync_coordinator
+    snapshot = ExtendedProvider(provider_id="antigravity", label="Antigravity",
+                                groups=agy_stub.fetch_usage.return_value)
+    monkeypatch.setattr(coordinator, "update_preferences", lambda *_: snapshot)
+    monkeypatch.setattr(coordinator, "redetect", lambda: snapshot)
+    expected = snapshot.model_dump(mode="json", exclude={"internal_field"})
+    for action in ("settings", "redetect"):
+        response = local_client(app).post("/api/v1/providers/antigravity/" + action, json={})
+        assert response.status_code == 200
+        assert response.json()["provider"] == expected
+    dashboard = local_client(app).get("/api/v1/dashboard").json()
+    for provider in dashboard["providers"].values():
+        assert provider["unverified_preview"] is False
+
+
+def _assert_private_history(response, login, success):
+    assert response.status_code == 200
+    for value in (login.masked_email, "testing@example.test", login.identity_key, "identity_key",
+                  "antigravity:gemini", "Gemini Models", "45%", success.isoformat()[:19]):
+        assert value not in response.text
+    if response.headers["content-type"].startswith("text/html"):
+        assert 'data-provider-card="antigravity"' in response.text
+        return
+    data = response.json()
+    provider = data.get("dashboard", data)["providers"]["antigravity"]
+    assert provider["account_label"] is None
+    assert provider["groups"] == [] and provider["reset_credits"] is None
+    assert provider["unverified_preview"] is False
+    assert provider["summary"]["updated_at"] is None
+    assert provider["summary"]["last_success_at"] is None
+
+
+def _assert_anonymous_preview(response, login, success, availability):
+    assert response.status_code == 200
+    preview = response.json()["dashboard"]["providers"]["antigravity"]
+    assert preview["unverified_preview"] and preview["state"] == "stale"
+    assert preview["availability"] == availability
+    assert preview["groups"][0]["metrics"][0]["remaining_pct"] == 45
+    assert preview["account_label"] is None and login.masked_email not in response.text
+    assert login.identity_key not in response.text and "identity_key" not in response.text
+    for key in ("updated_at", "last_success_at"):
+        assert datetime.fromisoformat(preview["summary"][key].replace("Z", "+00:00")) == success
+
+
+@pytest.mark.parametrize("after_usage", [False, True])
+@pytest.mark.parametrize("failure", [ConnectorTimeoutError, AnalyticsPageChangedError])
+def test_warm_login_failure_limits_history_to_local_panel(app, agy_stub, monkeypatch, failure, after_usage):
+    sync = app.state.container.antigravity_sync_coordinator
+    login = agy_stub.check_login_status.return_value
+    now = datetime.now(timezone.utc) - timedelta(minutes=2)
+    monkeypatch.setattr(sync, "_now", lambda: now)
+    monkeypatch.setattr(sync, "_connector", agy_stub)
+    sync.update_preferences(enabled=True)
+    ready = sync.refresh()
+    assert ready.account_label == login.masked_email and ready.groups
+    success = ready.summary.last_success_at
+    now += timedelta(minutes=2)
+    error = failure("unknown")
+    agy_stub.check_login_status.side_effect = [login, error] if after_usage else error
+    remote = TestClient(app, client=("192.0.2.10", 1234))
+    local = local_client(app)
+    refresh = remote.post("/api/v1/dashboard/refresh")
+    _assert_private_history(refresh, login, success)
+    assert refresh.json()["providers"]["antigravity"]["availability"] == "probe_failed"
+    assert agy_stub.fetch_usage.call_count == (2 if after_usage else 1)
+    for response in (
+        remote.get("/api/v1/dashboard"), remote.get("/dashboard"),
+        remote.post("/api/v1/dashboard/refresh?async_mode=1"),
+        local.get("/api/v1/runtime-status"),
+    ):
+        _assert_private_history(response, login, success)
+    _assert_anonymous_preview(local.get("/api/v1/runtime-status?viewer=panel"), login, success, "probe_failed")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_cold_history_requires_loopback_panel_until_login(app, agy_stub, monkeypatch, failed, wait_release):
     import threading
-    from datetime import timedelta
+
+    from app.models.usage_snapshot import DashboardSummary, PageState, ProviderSnapshot
+    from app.services.antigravity_sync_coordinator import AntigravitySyncCoordinator
+
+    container = app.state.container
+    container.provider_prefs.update(enabled=True)
+    store = container.antigravity_snapshot_store
+    login = agy_stub.check_login_status.return_value
+    success = datetime.now(timezone.utc) - timedelta(minutes=2)
+    store.save(ProviderSnapshot(
+        provider_id="antigravity", label="Antigravity", state=PageState.READY,
+        account_label=login.masked_email, groups=agy_stub.fetch_usage.return_value,
+        summary=DashboardSummary(updated_at=success, last_success_at=success),
+    ), login.identity_key)
+    cold = AntigravitySyncCoordinator(agy_stub, store, container.provider_prefs)
+    monkeypatch.setattr(container, "antigravity_sync_coordinator", cold)
+    release_login, fetching, release_usage = threading.Event(), threading.Event(), threading.Event()
+
+    def check_login():
+        wait_release(release_login, timeout=5)
+        if failed:
+            raise ConnectorTimeoutError("timeout")
+        return login
+
+    def fetch():
+        fetching.set()
+        wait_release(release_usage, timeout=5)
+        return agy_stub.fetch_usage.return_value
+
+    agy_stub.check_login_status.side_effect = check_login
+    agy_stub.fetch_usage.side_effect = fetch
+    local = local_client(app)
+    remote = TestClient(app, client=("192.0.2.10", 1234), base_url="http://127.0.0.1")
+    runtime = "/api/v1/runtime-status"
+    spoof = "?viewer=panel&include_unverified_preview=true"
+    cold.start()
+    try:
+        if failed:
+            release_login.set()
+            assert cold.refresh().availability == "probe_failed"
+        panel = local.get(runtime + "?viewer=panel&swr=1")
+        _assert_anonymous_preview(panel, login, success, "probe_failed" if failed else "detecting")
+        assert remote.get(runtime + spoof).status_code == 403
+        assert local.get(runtime + spoof, headers={"Host": "example.org"}).status_code == 403
+        assert local.get(runtime + spoof, headers={"Origin": "https://example.org"}).status_code == 403
+        for suffix in ("", "?viewer=icon", "?viewer=dashboard"):
+            _assert_private_history(local.get(runtime + suffix), login, success)
+        for client in (local, remote):
+            _assert_private_history(client.get("/api/v1/dashboard" + spoof), login, success)
+            _assert_private_history(client.get("/dashboard" + spoof), login, success)
+            refresh = "/api/v1/dashboard/refresh" + spoof
+            _assert_private_history(client.post(refresh + "&async_mode=1"), login, success)
+            if failed:  # A synchronous refresh joins the blocked probe while still detecting.
+                _assert_private_history(client.post(refresh), login, success)
+        assert store.snapshot_path.exists()
+        if not failed:
+            release_login.set()
+            assert fetching.wait(2)
+            agy = remote.get("/api/v1/dashboard").json()["providers"]["antigravity"]
+            assert agy["groups"] and agy["state"] == "stale" and agy["syncing"]
+            assert agy["account_label"] == login.masked_email and not agy["unverified_preview"]
+            html = remote.get("/dashboard").text
+            assert "上次数据 · 更新中…" in html and "45%" in html and login.masked_email in html
+    finally:
+        release_login.set()
+        release_usage.set()
+        try:
+            _wait_for_workers(cold, container.usage_sync_coordinator)
+        finally:
+            cold.stop()
+
+
+@pytest.mark.parametrize("availability", ["detecting", "probe_failed"])
+def test_unmarked_history_is_scrubbed_even_for_panel(app, agy_stub, monkeypatch, availability):
+    container = app.state.container
+    payload = container.get_aggregated_dashboard()
+    agy = payload.providers["antigravity"]
+    login = agy_stub.check_login_status.return_value
+    success = datetime.now(timezone.utc) - timedelta(minutes=2)
+    agy.enabled, agy.availability = True, availability
+    agy.account_label = login.masked_email
+    agy.groups = agy_stub.fetch_usage.return_value
+    agy.summary.updated_at = agy.summary.last_success_at = success
+    monkeypatch.setattr(container, "get_aggregated_dashboard", lambda **kwargs: payload)
+    client = local_client(app)
+    for path in ("/api/v1/dashboard", "/dashboard", "/api/v1/runtime-status?viewer=panel"):
+        _assert_private_history(client.get(path), login, success)
+    assert agy.groups and agy.summary.updated_at == success
+
+
+def test_public_serialization_rejects_even_a_mislabeled_panel_preview(app, agy_stub, monkeypatch):
+    from app.models.usage_snapshot import PageState
+
+    container = app.state.container
+    payload = container.get_aggregated_dashboard()
+    agy = payload.providers["antigravity"]
+    agy.enabled, agy.availability, agy.state = True, "available", PageState.STALE
+    agy.unverified_preview = True
+    login = agy_stub.check_login_status.return_value
+    agy.account_label = login.masked_email
+    agy.groups = agy_stub.fetch_usage.return_value
+    success = datetime.now(timezone.utc) - timedelta(minutes=2)
+    agy.summary.updated_at = agy.summary.last_success_at = success
+    monkeypatch.setattr(container, "get_aggregated_dashboard", lambda **kwargs: payload)
+    client = local_client(app)
+    for response in (
+        client.get("/dashboard"), client.get("/api/v1/dashboard?viewer=panel"),
+        client.get("/api/v1/runtime-status"), client.get("/api/v1/runtime-status?viewer=panel"),
+        client.post("/api/v1/dashboard/refresh"), client.post("/api/v1/dashboard/refresh?async_mode=1"),
+    ):
+        assert response.status_code == 200
+        assert login.masked_email not in response.text and "antigravity:gemini" not in response.text
+        assert "45%" not in response.text and success.isoformat()[:19] not in response.text
+        if response.headers["content-type"].startswith("application/json"):
+            data = response.json()
+            assert "antigravity" not in data.get("dashboard", data)["providers"]
+
+
+def test_runtime_swr_immediately_returns_cached_groups_while_fetching(app, agy_stub, monkeypatch, wait_release):
+    import threading
 
     sync = app.state.container.antigravity_sync_coordinator
     monkeypatch.setattr(sync, "_connector", agy_stub)
@@ -665,7 +905,7 @@ def test_runtime_swr_immediately_returns_cached_groups_while_fetching(app, agy_s
     release = threading.Event()
 
     def blocked():
-        assert release.wait(2)
+        wait_release(release, timeout=5)
         return snapshot.groups
 
     agy_stub.fetch_usage.side_effect = blocked
@@ -678,13 +918,13 @@ def test_runtime_swr_immediately_returns_cached_groups_while_fetching(app, agy_s
         assert client.get("/api/v1/runtime-status").json()["dashboard"]["providers"]["antigravity"]["syncing"]
     finally:
         release.set()
-    assert sync.refresh().state.value == "ready"
+        _wait_for_workers(sync)
+    assert sync.get_snapshot().state.value == "ready"
     assert agy_stub.fetch_usage.call_count == 2
 
 
 def test_refresh_both_providers_in_parallel_and_report_partial_success(app, agy_stub, monkeypatch):
     import threading
-    from datetime import timedelta
 
     container = app.state.container
     sync = container.antigravity_sync_coordinator
@@ -760,11 +1000,10 @@ def test_dashboard_html_applies_same_public_sanitization_as_json(app, monkeypatc
 
 
 @pytest.mark.parametrize("fast", ["codex", "antigravity"])
-def test_ten_viewers_manual_and_timers_share_jobs_and_publish_independently(app, agy_stub, monkeypatch, fast):
+def test_ten_viewers_manual_and_timers_share_jobs_and_publish_independently(app, agy_stub, monkeypatch, fast, wait_release):
     import threading
     import time
     from concurrent.futures import ThreadPoolExecutor
-    from datetime import timedelta
 
     container = app.state.container
     _create_account_with_context(app)
@@ -786,11 +1025,11 @@ def test_ten_viewers_manual_and_timers_share_jobs_and_publish_independently(app,
 
     def prepare(account_id):
         calls.append(account_id)
-        assert releases["codex"].wait(5)
+        wait_release(releases["codex"], timeout=5)
         return original(account_id)
 
     def fetch():
-        assert releases["antigravity"].wait(5)
+        wait_release(releases["antigravity"], timeout=5)
         return agy_stub.fetch_usage.return_value
 
     monkeypatch.setattr(container.usage_service, "prepare_dashboard", prepare)
@@ -840,6 +1079,7 @@ def test_ten_viewers_manual_and_timers_share_jobs_and_publish_independently(app,
     finally:
         for event in releases.values():
             event.set()
+        _wait_for_workers(agy, codex)
 
 
 def test_dashboard_swr_opt_in_both_sources_and_async_admission_whitelist(app, monkeypatch):
