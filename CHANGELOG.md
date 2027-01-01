@@ -4,7 +4,7 @@
 
 ## v1.3.4 - 双尺 Gauge 桌面图标、账号隐私与副屏刷新优化
 
-2027-01-01（Asia/Shanghai）。已完成签名构建与跨代隔离升级验证。详见[更新说明](docs/RELEASE_NOTES_v1.3.4.md)与[发布验证](docs/releases/v1.3.4-verification.md)。
+2027-01-01 21:17:27（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.4)并设为最新版，发布源码 `7e175da`。5 个附件的无认证下载和 SHA-256 核对通过，使用正式更新地址完成 1.3.3 完整副本隔离升级。详见[更新说明](docs/RELEASE_NOTES_v1.3.4.md)、[发布验证](docs/releases/v1.3.4-verification.md)及[发布回执](docs/releases/v1.3.4-release.md)。
 
 - 更换双尺 Gauge 桌面图标，统一 App、Web Session 与面板图标资源。
 - Codex 身份未确认或切换账号时，公共接口、副屏首屏和菜单栏隐藏历史额度、重置明细与时间。同账号已核验且上游暂时失效时，重连可保留可信数据。Antigravity 匿名历史预览仅限本机面板。

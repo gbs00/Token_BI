@@ -1,8 +1,10 @@
 # Token BI 解决方案
 
-## 当前版本 1.3.4
+## 当前发布版本 [1.3.4](https://github.com/gbs00/Token_BI/releases/tag/v1.3.4)
 
-1.3.4 换用双尺 Gauge 桌面图标。切换账号时会隐藏旧额度，同一账号短暂断网时可保留上次成功数据。副屏复用已有卡片并在断线后自动重连，桌面面板在通信恢复后继续刷新。详见[更新说明](docs/RELEASE_NOTES_v1.3.4.md)和[发布验证](docs/releases/v1.3.4-verification.md)。
+1.3.4 换用双尺 Gauge 桌面图标。切换账号时会隐藏旧额度，同一账号短暂断网时可保留上次成功数据。副屏复用已有卡片并在断线后自动重连，桌面面板在通信恢复后继续刷新。详见[更新说明](docs/RELEASE_NOTES_v1.3.4.md)、[发布验证](docs/releases/v1.3.4-verification.md)和[发布回执](docs/releases/v1.3.4-release.md)。
+
+已于 2027-01-01 21:17:27（Asia/Shanghai）发布为最新版。5 个附件已通过公开下载和 SHA-256 校验，正式更新地址已通过 1.3.3 完整 App 副本的隔离升级验证。
 
 在「设置 → Token BI 软件更新」中点击「检查更新」，或从 [GitHub Releases](https://github.com/gbs00/Token_BI/releases/latest) 下载最新 DMG。支持 Apple Silicon、macOS 11 或更高版本，沿用原生 WKWebView 和[共享 Python 运行库](docs/releases/v1.2.6-shared-runtime.md)。
 
