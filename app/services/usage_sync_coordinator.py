@@ -384,9 +384,16 @@ class UsageSyncCoordinator:
 
     def _change_access(self, enabled: bool) -> None:
         with self._access_lock:
+            # A manual reconnect can retry an already active account. Keep only
+            # a live OAuth confirmation that survives the access transition.
+            previous = self._public_confirmation() if enabled else None
             with self._state_lock:
+                if (previous is not self._confirmed_account or self._current.summary.connector_name != "codex_oauth"
+                        or not self._usage_service.access_state()[0]):
+                    previous = None
                 self._changing_access = True
                 self._invalidate()
+                generation = self._generation
             try:
                 self._usage_service.set_access_enabled(enabled)
                 with self._state_lock:
@@ -395,6 +402,10 @@ class UsageSyncCoordinator:
                         self._current = self._usage_service.empty_dashboard()
                         return
                     current = self.get_dashboard()
+                    if (previous and previous.identity_key and generation == self._generation
+                            and current.account and current.account.status == AccountStatus.ACTIVE
+                            and same_account_identity(previous, current.account)):
+                        self._confirmed_account = current.account
                     if current.metrics:
                         current = current.model_copy(update={
                             "state": PageState.STALE,

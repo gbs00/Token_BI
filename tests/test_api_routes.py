@@ -305,6 +305,58 @@ def test_same_account_login_failure_keeps_cached_quota(app, monkeypatch, action)
     assert container.latest_dashboard_store.snapshot_path.read_bytes() == saved
 
 
+@pytest.mark.parametrize("case", ["same", "changed", "revoked", "restart", "logout", "pending"])
+def test_offline_relogin_only_preserves_a_confirmed_live_oauth_account(app, monkeypatch, case):
+    from app.services.usage_connectors import CodexOAuthConnector
+    from app.services.usage_sync_coordinator import UsageSyncCoordinator
+    from test_usage_connectors import _build_unsigned_jwt
+
+    container = app.state.container
+    path = container.settings.codex_auth_paths[0]
+    offline = False
+
+    def login(email):
+        path.write_text(json.dumps({"tokens": {"access_token": _build_unsigned_jwt({"email": email})}}))
+
+    def get(*_args):
+        if offline:
+            raise ConnectorNetworkError("offline")
+        return {"weekly_remaining_pct": 77}
+
+    login("same.one@example.test")
+    manager = container.usage_connector_manager
+    monkeypatch.setattr(manager, "_connectors", [CodexOAuthConnector(auth_paths=[path], http_get=get)])
+    client = local_client(app)
+    assert client.post("/api/v1/account-session/login").json()["ok"]
+    before = client.get("/api/v1/dashboard").json()
+    assert before["metrics"][0]["remaining_pct"] == 77
+    offline = True
+    assert client.post("/api/v1/dashboard/refresh").json()["metrics"] == before["metrics"]
+    if case in {"changed", "revoked"}:
+        login("same.two@example.test")
+        if case == "revoked":
+            assert not client.get("/api/v1/dashboard").json()["metrics"]
+            login("same.one@example.test")
+        monkeypatch.setattr(manager, "network_available", lambda: False)
+    elif case == "restart":
+        restored = UsageSyncCoordinator(container.usage_service, container.latest_dashboard_store)
+        monkeypatch.setattr(container, "usage_sync_coordinator", restored)
+    elif case == "logout":
+        container.usage_sync_coordinator.disconnect()
+    elif case == "pending":
+        container.account_service.update_account_status(before["account"]["account_id"], "pending")
+
+    result = client.post("/api/v1/account-session/login").json()
+    assert not result["ok"] and result["action"] == "resume"
+    after = client.get("/api/v1/dashboard").json()
+    if case == "same":
+        assert after["state"] == "stale" and after["metrics"] == before["metrics"]
+        assert after["summary"]["last_success_at"] == before["summary"]["last_success_at"]
+    else:
+        assert after["metrics"] == after["providers"]["codex"]["groups"] == []
+        assert after["summary"]["last_success_at"] is None
+
+
 @pytest.mark.parametrize("state,opens_web", [("source_changed", True), ("reauth_required", True),
                                            ("stale", False), ("rate_limited", False)])
 def test_manual_login_opens_web_for_identity_or_challenge_but_not_network(app, monkeypatch, state, opens_web):
