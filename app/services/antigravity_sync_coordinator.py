@@ -262,6 +262,11 @@ class AntigravitySyncCoordinator:
                 return None
             return max(0.0, (due - now).total_seconds())
 
+    def web_event(self, event: str) -> None:
+        if event == "wake":
+            with self._condition:
+                self._condition.notify_all()
+
     def _run(self) -> None:
         with self._condition:
             while not self._stopped:
@@ -271,7 +276,7 @@ class AntigravitySyncCoordinator:
                         self._launch(probe=self._needs_probe)
                         continue
                     delay = self.COOLDOWN_SECONDS
-                self._condition.wait(timeout=None if delay is None else min(delay, 5.0))
+                self._condition.wait(timeout=None if delay is None else min(delay, 30.0))
 
     def _valid_history(self, summary: DashboardSummary) -> bool:
         success = summary.last_success_at

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from app.http_access import allows_local_management
@@ -109,6 +111,20 @@ _DASHBOARD = {
 
 def _public_dashboard(payload: DashboardPayload, *, include_unverified_preview: bool = False) -> dict:
     result = payload.model_dump(mode="json", include=_DASHBOARD)
+    codex = result["providers"].get("codex")
+    visible_states = {"ready", "stale", "rate_limited"}
+    if (not result["account"] or result["account"]["status"] != "active"
+            or result["state"] not in visible_states
+            or (codex and (not codex["enabled"] or codex["availability"] != "available"
+                           or codex["unverified_preview"] or codex["state"] not in visible_states))):
+        # Both shapes are public, including the local panel's runtime-status response.
+        result["metrics"] = []
+        if codex:
+            codex["groups"] = []
+        for section in (result, codex):
+            if section:
+                section["reset_credits"] = None
+                section["summary"].update(updated_at=None, last_success_at=None, last_attempt_at=None)
     agy = result["providers"].get("antigravity")
     if agy and agy.get("unverified_preview"):
         if include_unverified_preview and agy["enabled"] and agy["availability"] in {"detecting", "probe_failed"}:
@@ -193,8 +209,23 @@ def health(request: Request) -> dict:
     }
 
 
+def _etag_matches(header_value: Optional[str], etag: str) -> bool:
+    if not header_value:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for raw in header_value.split(","):
+        token = raw.strip()
+        if token == "*":
+            return True
+        if token.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
 @management_router.get("/runtime-status")
-def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = False) -> dict:
+def runtime_status(
+    request: Request, response: Response, viewer: Optional[str] = None, swr: bool = False,
+) -> dict:
     container = request.app.state.container
     # require_local_management has already checked client, Host and Origin for this local-only route.
     # The icon reads the same route without viewer=panel. Public routes never opt in.
@@ -205,7 +236,7 @@ def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = F
     usage = {
         "state": dashboard["state"],
         "message": dashboard["message"],
-        "has_data": bool(cached.metrics),
+        "has_data": bool(dashboard["metrics"]),
         "updated_at": summary["last_success_at"] or summary["updated_at"],
         "source_updated_at": summary["updated_at"],
         "last_attempt_at": summary["last_attempt_at"],
@@ -214,6 +245,9 @@ def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = F
         "source_detail": summary["source_detail"],
         "connector_name": summary["connector_name"],
     }
+    codex = cached.providers.get("codex") if cached.providers else None
+    access_enabled = codex.enabled if codex is not None else container.account_service.access_state()[0]
+    response.headers["Cache-Control"] = "no-store"
     return {
         "ok": True,
         "service": MAIN_SERVICE_MARKER,
@@ -222,15 +256,21 @@ def runtime_status(request: Request, viewer: Optional[str] = None, swr: bool = F
         "usage": usage,
         "dashboard": dashboard,
         "provider_prefs": container.antigravity_sync_coordinator.preferences(),
-        "access_enabled": container.account_service.access_state()[0],
+        "access_enabled": access_enabled,
     }
 
 
 @public_router.get("/dashboard")
-def get_dashboard(request: Request, account_id: Optional[str] = None, swr: bool = False) -> dict:
+def get_dashboard(request: Request, account_id: Optional[str] = None, swr: bool = False) -> Response:
     container = request.app.state.container
     payload = container.get_aggregated_dashboard(account_id=account_id, viewer="dashboard", trigger_swr=swr)
-    return _public_dashboard(payload)
+    public = _public_dashboard(payload)
+    body = json.dumps(public, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    etag = f'"{hashlib.sha256(body).hexdigest()[:24]}"'
+    headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    return Response(content=body, media_type="application/json", headers=headers)
 
 
 @management_router.post("/accounts", status_code=status.HTTP_201_CREATED)

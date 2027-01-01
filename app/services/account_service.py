@@ -7,6 +7,7 @@ import time
 import uuid
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -15,50 +16,87 @@ from app.models.account import AccountRecord, AccountStatus, CreateAccountReques
 from app.services.local_json_store import quarantine_json, staged_private_json, write_private_json
 
 
+@dataclass(frozen=True)
+class _AccountCacheEntry:
+    version: tuple[int, ...]
+    raw: dict
+    accounts: tuple[AccountRecord, ...]
+    access_enabled: bool
+    access_revision: int
+    recovery_required: bool
+
+
 class AccountService:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._lock = threading.RLock()
         self._cached_payload: Optional[dict] = None
         self._cached_version: Optional[tuple[int, ...]] = None
+        self._cached_entry: Optional[_AccountCacheEntry] = None
         self._ensure_accounts_file()
 
     def _ensure_accounts_file(self) -> None:
         if not self._settings.accounts_file.exists():
             self._write_payload({"accounts": []})
 
-    def _read_payload(self) -> dict:
+    def _invalidate_cache(self) -> None:
+        self._cached_payload = None
+        self._cached_version = None
+        self._cached_entry = None
+
+    def _read_entry(self) -> _AccountCacheEntry:
         with self._lock:
             try:
                 stat = self._settings.accounts_file.stat()
                 version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-                if self._cached_payload is not None and self._cached_version == version:
-                    return deepcopy(self._cached_payload)
+                if self._cached_entry is not None and self._cached_entry.version == version:
+                    return self._cached_entry
                 raw = json.loads(self._settings.accounts_file.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict) or not isinstance(raw.get("accounts"), list):
                     raise ValueError("Invalid account metadata")
-                for item in raw["accounts"]:
-                    AccountRecord.model_validate(item)
+                validated = tuple(AccountRecord.model_validate(item) for item in raw["accounts"])
                 revision = raw.get("access_revision", 0)
                 if type(revision) is not int or revision < 0:
                     raise ValueError("Invalid access revision")
-                if type(raw.get("access_enabled", True)) is not bool:
+                access_enabled = raw.get("access_enabled", True)
+                if type(access_enabled) is not bool:
                     raise ValueError("Invalid access state")
                 # 使用读取前的版本；读取期间被替换的文件会在下一次访问时重新校验。
+                raw_copy = deepcopy(raw)
+                entry = _AccountCacheEntry(
+                    version=version,
+                    raw=raw_copy,
+                    accounts=validated,
+                    access_enabled=access_enabled is True,
+                    access_revision=int(revision),
+                    recovery_required=raw.get("recovery_required") is True,
+                )
                 self._cached_version = version
-                self._cached_payload = deepcopy(raw)
-                return raw
+                self._cached_payload = raw_copy
+                self._cached_entry = entry
+                return entry
             except (ValueError, TypeError, FileNotFoundError):
                 quarantine_json(self._settings.accounts_file)
                 # 损坏时不自动恢复授权；新代次阻止旧采集结果越过恢复边界。
                 recovered = {"accounts": [], "access_enabled": False,
                              "access_revision": time.time_ns(), "recovery_required": True}
                 self._write_payload(recovered)
-                return recovered
+                return _AccountCacheEntry(
+                    version=(),
+                    raw=recovered,
+                    accounts=(),
+                    access_enabled=False,
+                    access_revision=int(recovered["access_revision"]),
+                    recovery_required=True,
+                )
+
+    def _read_payload(self) -> dict:
+        with self._lock:
+            return deepcopy(self._read_entry().raw)
 
     def _read_accounts(self) -> list[AccountRecord]:
-        raw = self._read_payload()
-        return [AccountRecord.model_validate(item) for item in raw.get("accounts", [])]
+        with self._lock:
+            return [account.model_copy() for account in self._read_entry().accounts]
 
     def _write_accounts(self, accounts: list[AccountRecord]) -> None:
         payload = self._read_payload()
@@ -68,17 +106,30 @@ class AccountService:
     def _write_payload(self, payload: dict) -> None:
         with self._lock:
             write_private_json(self._settings.accounts_file, payload)
-            self._cached_payload = None
-            self._cached_version = None
+            self._invalidate_cache()
 
     @property
     def recovery_required(self) -> bool:
-        return self._read_payload().get("recovery_required") is True
+        return self._read_entry().recovery_required
 
     def access_state(self) -> tuple[bool, int]:
-        with self._lock:
-            raw = self._read_payload()
-            return raw.get("access_enabled", True) is True, int(raw.get("access_revision", 0))
+        entry = self._read_entry()
+        return entry.access_enabled, entry.access_revision
+
+    def read_consistent_state(
+        self, preferred_account_id: Optional[str] = None,
+    ) -> tuple[bool, int, bool, Optional[AccountRecord]]:
+        """Read access flags, revision and selected account from one consistent snapshot."""
+        entry = self._read_entry()
+        if not entry.access_enabled:
+            return False, entry.access_revision, entry.recovery_required, None
+        selected = self._pick_preferred(list(entry.accounts), preferred_account_id)
+        return (
+            True,
+            entry.access_revision,
+            entry.recovery_required,
+            selected.model_copy() if selected is not None else None,
+        )
 
     def set_access_enabled(self, enabled: bool) -> None:
         while True:
@@ -91,7 +142,7 @@ class AccountService:
                     if self._read_payload() != original:
                         continue
                     os.replace(temporary, self._settings.accounts_file)
-                    self._cached_payload = self._cached_version = None
+                    self._invalidate_cache()
                     return
 
     def _publish_accounts(self, accounts, original, guard) -> None:
@@ -102,7 +153,7 @@ class AccountService:
                 if self._read_payload() != original:
                     raise RuntimeError("Account metadata changed during sync")
                 os.replace(temporary, self._settings.accounts_file)
-                self._cached_payload = self._cached_version = None
+                self._invalidate_cache()
 
     def commit_synced_account(
         self, proposed: AccountRecord, revision: int, *, validated: bool = True, guard=nullcontext,
@@ -142,10 +193,9 @@ class AccountService:
             accounts = self._read_accounts()
         return self._select_visible_accounts(accounts, preferred_account_id)
 
-    def preferred_account(self, preferred_account_id: Optional[str] = None) -> Optional[AccountRecord]:
-        with self._lock:
-            accounts = self._read_accounts()
-
+    def _pick_preferred(
+        self, accounts: list[AccountRecord], preferred_account_id: Optional[str] = None,
+    ) -> Optional[AccountRecord]:
         visible_accounts = self._select_visible_accounts(accounts, preferred_account_id)
         if not visible_accounts:
             return None
@@ -162,6 +212,10 @@ class AccountService:
                         return account
 
         return visible_accounts[0]
+
+    def preferred_account(self, preferred_account_id: Optional[str] = None) -> Optional[AccountRecord]:
+        accounts = self._read_accounts()
+        return self._pick_preferred(accounts, preferred_account_id)
 
     def get_account(self, account_id: str) -> Optional[AccountRecord]:
         with self._lock:

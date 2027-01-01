@@ -4,12 +4,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::io::Write;
-use std::sync::{atomic::Ordering::SeqCst, Arc, Mutex};
+use std::sync::{atomic::Ordering::SeqCst, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{async_runtime::JoinHandle, Manager, Url, WebviewWindow};
+use tauri::{async_runtime::JoinHandle, Emitter, Manager, Url, WebviewWindow};
 use tauri_plugin_updater::{Error, Update, UpdaterExt};
 
-use super::{launch_services, trusted_window, DesktopState};
+use super::{spawn_reserved_services, trusted_window, DesktopState};
 
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const STALE: Duration = Duration::from_secs(5 * 60);
@@ -207,7 +207,7 @@ impl CheckFailure {
     }
 }
 
-pub(super) struct Updates(Mutex<Inner<Update>>);
+pub(super) struct Updates(Mutex<Inner<Update>>, Condvar);
 
 struct Inner<T> {
     candidate: Option<Candidate<T>>,
@@ -217,6 +217,7 @@ struct Inner<T> {
     active: Option<Operation>,
     async_task: Option<JoinHandle<()>>,
     exiting: bool,
+    launching: bool,
     preparing: bool,
     committing_install: bool,
     approval: Option<Approval>,
@@ -230,7 +231,7 @@ struct Inner<T> {
 
 impl Default for Updates {
     fn default() -> Self {
-        Self(Mutex::new(Inner::new(Now::get())))
+        Self(Mutex::new(Inner::new(Now::get())), Condvar::new())
     }
 }
 
@@ -244,6 +245,7 @@ impl<T> Inner<T> {
             active: None,
             async_task: None,
             exiting: false,
+            launching: false,
             preparing: false,
             committing_install: false,
             approval: None,
@@ -542,8 +544,24 @@ impl<T> Inner<T> {
         self.finish(op);
     }
 
+    // Launch, install commit and exit share this lock. Only reserve the work here.
+    fn reserve_launch(&mut self, bootstrap: &Mutex<Value>) -> Result<bool, String> {
+        if self.exiting
+            || self.committing_install
+            || self.active.is_some_and(|op| op.intent == Intent::Install)
+        {
+            return Err("正在安装更新或退出应用，请稍候。".into());
+        }
+        if self.launching {
+            return Ok(false);
+        }
+        self.launching = true;
+        *bootstrap.lock().unwrap() = json!({"phase": "starting"});
+        Ok(true)
+    }
+
     fn commit_install(&mut self, op: Operation) -> bool {
-        if !self.current(op) || op.intent != Intent::Install || self.preparing {
+        if self.launching || !self.current(op) || op.intent != Intent::Install || self.preparing {
             return false;
         }
         self.committing_install = true;
@@ -582,12 +600,24 @@ impl Updates {
     }
 
     pub(super) fn retry_services(&self, app: &tauri::AppHandle) -> Result<(), String> {
-        let inner = self.0.lock().unwrap();
-        if inner.exiting || inner.active.is_some_and(|op| op.intent == Intent::Install) {
-            return Err("正在安装更新或退出应用，请稍候。".into());
+        let state = app.state::<DesktopState>();
+        let reserved = self.0.lock().unwrap().reserve_launch(&state.bootstrap)?;
+        if reserved {
+            spawn_reserved_services(app);
         }
-        launch_services(app);
         Ok(())
+    }
+
+    pub(super) fn finish_launch(&self) {
+        self.0.lock().unwrap().launching = false;
+        self.1.notify_all();
+    }
+
+    pub(super) fn wait_for_launch_idle(&self) {
+        let mut inner = self.0.lock().unwrap();
+        while inner.launching {
+            inner = self.1.wait(inner).unwrap();
+        }
     }
 
     pub(super) fn snapshot(&self) -> Value {
@@ -626,11 +656,15 @@ fn timestamp(time: Option<SystemTime>) -> u64 {
         .as_secs()
 }
 
+fn emit_update_state(app: &tauri::AppHandle) {
+    let _ = app.emit_to("main", "update-state", ());
+}
+
 pub(super) fn start_scheduler(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             let _ = start(&app, Intent::Check, Trigger::Scheduled, None, None);
         }
     });
@@ -836,6 +870,7 @@ fn start(
         return Ok(());
     };
     let offline = approval.is_some();
+    let emit_handle = app.clone();
     let app = app.clone();
     inner.async_task = Some(tauri::async_runtime::spawn(async move {
         {
@@ -850,12 +885,13 @@ fn start(
             let result = fetch_candidate(&app).await;
             let state = app.state::<Updates>();
             let installed = &app.package_info().version;
-            if !state
+            let keep_going = state
                 .0
                 .lock()
                 .unwrap()
-                .preflight(op, result, installed, Now::get())
-            {
+                .preflight(op, result, installed, Now::get());
+            emit_update_state(&app);
+            if !keep_going {
                 return;
             }
         }
@@ -889,15 +925,26 @@ fn start(
         };
         download(&app, op, identity, release).await;
     }));
+    drop(inner);
+    emit_update_state(&emit_handle);
     Ok(())
 }
 
 async fn download(app: &tauri::AppHandle, op: Operation, identity: Identity, mut release: Update) {
     release.timeout = Some(Duration::from_secs(15 * 60));
     let state = app.state::<Updates>();
+    let last_emit = Mutex::new(Instant::now() - Duration::from_secs(1));
     let bytes = release
         .download(
-            |chunk, total| state.0.lock().unwrap().progress(op, chunk, total),
+            |chunk, total| {
+                state.0.lock().unwrap().progress(op, chunk, total);
+                let mut guard = last_emit.lock().unwrap();
+                if guard.elapsed() >= Duration::from_millis(150) {
+                    *guard = Instant::now();
+                    drop(guard);
+                    emit_update_state(app);
+                }
+            },
             || {},
         )
         .await;
@@ -910,6 +957,7 @@ async fn download(app: &tauri::AppHandle, op: Operation, identity: Identity, mut
         }
     };
     state.0.lock().unwrap().downloaded(op, identity, result);
+    emit_update_state(app);
 }
 
 fn install(
@@ -935,11 +983,13 @@ fn install(
         ensure_writable_install()?;
         {
             let mut inner = updates.0.lock().unwrap();
-            if state.bootstrap.lock().unwrap()["phase"] == "starting" {
-                return Err("本地服务正在启动，请稍后重试安装。".into());
-            }
             if !inner.commit_install(op) {
-                return Err("应用正在退出。".into());
+                return Err(if inner.launching {
+                    "本地服务正在启动，请稍后重试安装。"
+                } else {
+                    "应用正在退出。"
+                }
+                .into());
             }
         }
         if state
@@ -976,10 +1026,18 @@ fn install(
             }
             inner.error = Some((op.intent.error_phase(), message));
             if stopped_for_install {
+                // Reset shutdown while install slot is still held so concurrent quit cannot race it.
                 state.shutdown.store(false, SeqCst);
-                launch_services(app);
             }
             inner.finish(op);
+            // Hand the install slot directly to recovery before another install or quit can start.
+            let relaunch =
+                stopped_for_install && inner.reserve_launch(&state.bootstrap).unwrap_or(false);
+            drop(inner);
+            if relaunch {
+                spawn_reserved_services(app);
+            }
+            emit_update_state(app);
         }
     }
 }
@@ -1499,6 +1557,55 @@ mod tests {
         updates.discard_package();
         assert!(!path.exists());
         assert!(updates.0.lock().unwrap().package.is_none());
+    }
+
+    #[test]
+    fn retry_reservation_excludes_install_commit_in_both_orders() {
+        let now = Now::get();
+        let mut inner = pending(now, true);
+        let boot = Mutex::new(json!({"phase": "error"}));
+        assert!(inner.reserve_launch(&boot).unwrap());
+        assert!(!inner.reserve_launch(&boot).unwrap());
+        assert_eq!(boot.lock().unwrap()["phase"], "starting");
+        let op = begin(&mut inner, Intent::Install, now);
+        assert!(inner.preflight(op, Ok(Some(candidate("1.2.9"))), &installed(), now));
+        // Even a ready notification cannot open the gate before the worker exits.
+        *boot.lock().unwrap() = json!({"phase": "ready"});
+        assert!(!inner.commit_install(op));
+        inner.launching = false;
+        assert!(inner.reserve_launch(&boot).is_err());
+        assert!(inner.commit_install(op));
+        assert!(inner.reserve_launch(&boot).is_err());
+        assert_eq!(boot.lock().unwrap()["phase"], "ready");
+        inner.finish(op);
+        assert!(inner.reserve_launch(&boot).unwrap());
+        assert_eq!(boot.lock().unwrap()["phase"], "starting");
+    }
+
+    #[test]
+    fn quit_drains_reserved_launch_and_failed_quit_allows_retry() {
+        let updates = Updates::default();
+        let boot = Mutex::new(json!({"phase": "idle"}));
+        assert!(updates.0.lock().unwrap().reserve_launch(&boot).unwrap());
+        let (started, exiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let launch = super::super::LaunchGuard(&updates);
+            let quit = scope.spawn(|| {
+                assert!(updates.begin_exit(false));
+                started.send(()).unwrap();
+                updates.wait_for_launch_idle();
+            });
+            exiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(updates.0.lock().unwrap().reserve_launch(&boot).is_err());
+            assert!(!quit.is_finished());
+            drop(launch);
+            quit.join().unwrap();
+        });
+        let mut inner = updates.0.lock().unwrap();
+        assert!(!inner.launching);
+        assert!(inner.reserve_launch(&boot).is_err());
+        assert!(inner.resume_after_exit().is_none());
+        assert!(inner.reserve_launch(&boot).unwrap());
     }
 
     #[test]

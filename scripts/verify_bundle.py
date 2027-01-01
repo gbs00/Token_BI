@@ -187,7 +187,7 @@ def verify(bundle: Path) -> None:
                 main_port = status["port"]
                 assert request(main_port, "/api/v1/health")["version"] == expected
                 with opener.open(f"http://127.0.0.1:{main_port}/dashboard", timeout=5) as response:
-                    assert "20261217-swr" in response.read().decode()
+                    assert "20261227-perf" in response.read().decode()
                 with opener.open(f"http://127.0.0.1:{main_port}/static/css/dashboard.css", timeout=5) as response:
                     assert b".provider-grid" in response.read()
                 with opener.open(f"http://127.0.0.1:{main_port}/static/js/dashboard.js", timeout=5) as response:

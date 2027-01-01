@@ -417,3 +417,51 @@ test('disconnected providers stop syncing and only verified quota survives', () 
     assert.equal(model.showAntigravity, false);
   }
 });
+
+test('dual-source tracker never reports full success when second source is in backoff or cooldown', () => {
+  const tracker = globalThis.TokenBIRefresh.createTracker();
+  assert.equal(tracker.begin({
+    codex: { status: 'started', attempt_id: 'c1', retry_after_seconds: 0 },
+    antigravity: { status: 'backoff', attempt_id: null, retry_after_seconds: 300 },
+  }), '正在更新额度…');
+  const backoffOutcome = tracker.settle({
+    providers: { codex: { syncing: false, attempt_id: 'c1', attempt_status: 'success' } },
+  });
+  assert.equal(backoffOutcome.danger, false);
+  assert.ok(backoffOutcome.message.includes('部分成功'));
+  assert.ok(backoffOutcome.message.includes('Antigravity 暂时受限'));
+  assert.notEqual(backoffOutcome.message, '额度已更新');
+
+  assert.equal(tracker.begin({
+    codex: { status: 'started', attempt_id: 'c2', retry_after_seconds: 0 },
+    antigravity: { status: 'cooldown', attempt_id: null, retry_after_seconds: 15 },
+  }), '正在更新额度…');
+  const cooldownOutcome = tracker.settle({
+    providers: { codex: { syncing: false, attempt_id: 'c2', attempt_status: 'success' } },
+  });
+  assert.equal(cooldownOutcome.danger, false);
+  assert.ok(cooldownOutcome.message.includes('Codex 已更新'));
+  assert.ok(cooldownOutcome.message.includes('Antigravity 使用最近数据'));
+});
+
+test('shared formatStoredResets handles unknown expiry dates, stale flag, and zero count consistently', () => {
+  const now = Date.parse('2026-12-27T02:00:00Z');
+  const unknown = globalThis.TokenBIRefresh.formatStoredResets({
+    available_count: 2, expires_at: [null, null], details_stale: true,
+    details_updated_at: '2026-12-27T01:55:00Z',
+  }, now);
+  assert.equal(unknown.count, 2);
+  assert.equal(unknown.unknown, 2);
+  assert.equal(unknown.stale, true);
+  assert.equal(unknown.summaryText, '到期时间暂未同步');
+
+  const mixed = globalThis.TokenBIRefresh.formatStoredResets({
+    available_count: 2, expires_at: ['2026-12-27T04:30:00Z', null],
+  }, now);
+  assert.equal(mixed.summaryText, '2h 30m · 到期时间暂未同步');
+
+  const empty = globalThis.TokenBIRefresh.formatStoredResets({ available_count: 0, expires_at: [] }, now);
+  assert.equal(empty.count, 0);
+  assert.equal(empty.summaryText, '暂无可用重置');
+  assert.equal(globalThis.TokenBIRefresh.formatStoredResets(null, now), null);
+});

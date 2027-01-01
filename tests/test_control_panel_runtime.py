@@ -21,12 +21,26 @@ def test_invalid_runtime_state_falls_back_to_default_port(monkeypatch, tmp_path,
     assert control_panel._current_main_port() == control_panel.DEFAULT_MAIN_PORT
 
 
-@pytest.mark.parametrize("value", ["Infinity", "NaN", "-1", "65536", "null", "[]"])
+@pytest.mark.parametrize("value", ["Infinity", "NaN", "-1", "0", "65536", "null", "[]", "true", "8788.5"])
 def test_invalid_runtime_port_falls_back_without_crashing(monkeypatch, tmp_path, value):
     path = tmp_path / "runtime.json"
     path.write_text('{"port":' + value + '}')
     monkeypatch.setattr(control_panel, "RUNTIME_STATE_FILE", path)
+    monkeypatch.setattr(control_panel, "_runtime_port_cache", None)
     assert control_panel._current_main_port() == control_panel.DEFAULT_MAIN_PORT
+    assert control_panel._runtime_port_cache is None
+
+
+def test_transient_runtime_read_failure_does_not_cache_fallback(monkeypatch, tmp_path):
+    path = tmp_path / "runtime.json"
+    path.write_text('{"port":8812}')
+    monkeypatch.setattr(control_panel, "RUNTIME_STATE_FILE", path)
+    monkeypatch.setattr(control_panel, "_runtime_port_cache", None)
+    reads = iter([{}, {"port": 8812}])
+    monkeypatch.setattr(control_panel, "_read_runtime_state", lambda: next(reads))
+    assert control_panel._current_main_port() == control_panel.DEFAULT_MAIN_PORT
+    assert control_panel._current_main_port() == 8812
+    assert control_panel._current_main_port() == 8812  # Only a validated port can be reused.
 
 
 def test_runtime_write_is_atomic_and_preserves_previous_state_on_failure(monkeypatch, tmp_path):
@@ -581,9 +595,29 @@ def test_status_account_does_not_resurrect_local_identity_when_disconnected(monk
     assert control_panel._status_account(True, {"account": None, "access_enabled": False}) is None
 
 
+def test_pairing_does_not_retry_internal_type_error_with_cached_urls(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    def broken_urls(force_refresh=False):
+        calls.append(force_refresh)
+        raise TypeError("invalid network result")
+
+    monkeypatch.setattr(control_panel, "_dashboard_urls", broken_urls)
+    handler = SimpleNamespace(path="/api/pairing?kind=lan", _allow_request=lambda: True)
+    with pytest.raises(TypeError, match="invalid network result"):
+        control_panel.ControlPanelHandler.do_GET(handler)
+    assert calls == [True]
+
+
 def test_pairing_keeps_qr_and_url_in_same_snapshot_and_stays_local(monkeypatch):
     captured = []
-    monkeypatch.setattr(control_panel, "_dashboard_urls", lambda: {"lan": "http://192.168.1.20:8787/dashboard", "fixed": ""})
+
+    def fresh_urls(*, force_refresh):
+        assert force_refresh is True
+        return {"lan": "http://192.168.1.20:8787/dashboard", "fixed": ""}
+
+    monkeypatch.setattr(control_panel, "_dashboard_urls", fresh_urls)
     monkeypatch.setattr(control_panel, "_qrcode_svg", lambda url: captured.append(url) or "<svg/>")
     monkeypatch.setattr(control_panel, "_logout_account_flow", lambda: {"ok": True, "action": "logout"})
     server = control_panel.ThreadingHTTPServer(("127.0.0.1", 0), control_panel.ControlPanelHandler)
@@ -837,3 +871,86 @@ def test_async_refresh_timeout_does_not_resend_post(monkeypatch):
     assert timeout == 5
     assert code == 200 and result["ok"] is False and result["results"] == []
     assert "timed out" in result["message"]
+
+
+@pytest.mark.parametrize("status,state,provider", [
+    ("active", "source_changed", {}), ("active", "reauth_required", {}),
+    ("pending", "ready", {}), ("expired", "stale", {}), ("invalid", "ready", {}),
+    ("active", "ready", {"state": "source_changed"}), ("active", "ready", {"enabled": False}),
+    ("active", "stale", {"unverified_preview": True}),
+])
+def test_tray_hides_unconfirmed_codex_even_if_backend_includes_metrics(monkeypatch, status, state, provider):
+    runtime = {
+        "service": control_panel.MAIN_SERVICE_MARKER, "access_enabled": True,
+        "dashboard": {
+            "account": {"status": status}, "state": state,
+            "metrics": [{"metric_type": "weekly", "remaining_pct": 88}],
+            "providers": {
+                "codex": {"syncing": True, **provider},
+                "antigravity": {"availability": "available", "groups": [
+                    {"group_id": "gemini", "metrics": [{"metric_type": "session", "remaining_pct": 42}]},
+                ]},
+            },
+        },
+    }
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_runtime_status", lambda: runtime)
+    tray = control_panel._tray_status_payload()
+    assert tray["syncing"]
+    assert tray["dashboard"]["metrics"] == []
+    assert tray["dashboard"]["providers"]["antigravity"]["groups"][0]["metrics"][0]["remaining_pct"] == 42
+
+
+def test_tray_status_endpoint_supports_etag_304_and_excludes_private_preview(monkeypatch):
+    runtime_state = {
+        "service": control_panel.MAIN_SERVICE_MARKER,
+        "access_enabled": True,
+        "dashboard": {
+            "account": {"status": "active", "masked_email": "secret****@example.com"},
+            "state": "ready",
+            "metrics": [{"metric_type": "session", "remaining_pct": 88, "window_minutes": 300}],
+            "providers": {
+                "codex": {"syncing": False},
+                "antigravity": {
+                    "enabled": True,
+                    "availability": "detecting",
+                    "unverified_preview": True,
+                    "groups": [{"group_id": "gemini", "metrics": [{"metric_type": "session", "remaining_pct": 97}]}],
+                },
+            },
+        },
+    }
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_runtime_status", lambda: runtime_state)
+    monkeypatch.setattr(control_panel, "_dashboard_urls", lambda: pytest.fail("托盘接口不应探测局域网"))
+    monkeypatch.setattr(control_panel, "_tail_log", lambda: pytest.fail("托盘接口不应读取日志"))
+    server = control_panel.ThreadingHTTPServer(("127.0.0.1", 0), control_panel.ControlPanelHandler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}", trust_env=False) as client:
+            assert client.get("/api/tray-status", headers={"Origin": "https://untrusted.example"}).status_code == 403
+            first = client.get("/api/tray-status")
+            assert first.status_code == 200
+            assert first.headers.get("cache-control") == "no-store"
+            etag = first.headers.get("etag")
+            assert etag
+            body = first.json()
+            assert body["healthy"] is True
+            assert body["dashboard"]["metrics"][0]["remaining_pct"] == 88
+            assert "secret****" not in first.text
+            assert body["dashboard"]["providers"] == {}
+
+            second = client.get("/api/tray-status", headers={"If-None-Match": etag})
+            assert second.status_code == 304
+            assert second.content == b""
+
+            runtime_state["dashboard"]["metrics"][0]["remaining_pct"] = 77
+            third = client.get("/api/tray-status", headers={"If-None-Match": etag})
+            assert third.status_code == 200
+            assert third.headers.get("etag") != etag
+            assert third.json()["dashboard"]["metrics"][0]["remaining_pct"] == 77
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=2)

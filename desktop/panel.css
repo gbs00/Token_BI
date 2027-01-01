@@ -23,6 +23,7 @@
   --primary: #27586c;
   --primary-hover: #1e495a;
   --primary-text: #ffffff;
+  --feedback-text: #27586c;
   --notice-bg: #faf4e6;
   --notice-border: rgba(185, 134, 34, 0.28);
   --notice-text: #8c5e12;
@@ -58,6 +59,7 @@
     --primary: #3b6f84;
     --primary-hover: #498198;
     --primary-text: #ffffff;
+    --feedback-text: #b9e5f4;
     --notice-bg: rgba(224, 169, 76, 0.14);
     --notice-border: rgba(224, 169, 76, 0.3);
     --notice-text: #f0c878;
@@ -92,6 +94,7 @@
   --primary: #3b6f84;
   --primary-hover: #498198;
   --primary-text: #ffffff;
+  --feedback-text: #b9e5f4;
   --notice-bg: rgba(224, 169, 76, 0.14);
   --notice-border: rgba(224, 169, 76, 0.3);
   --notice-text: #f0c878;
@@ -197,7 +200,9 @@ h2 { font-size: 14px; font-weight: 620; }
   align-items: center;
   gap: 8px;
   min-height: 22px;
+  border-radius: 6px;
 }
+.metric:hover { background: var(--hover); }
 .metric.tone-warn { --metric-color: var(--bar-warn); --metric-text-color: var(--text-warn); }
 .metric.tone-critical { --metric-color: var(--bar-critical); --metric-text-color: var(--text-critical); }
 .metric.tone-unknown { --metric-color: var(--subtle); --metric-text-color: var(--secondary); }
@@ -353,7 +358,7 @@ footer button + button::before { content: ""; position: absolute; left: 0; heigh
 .url-row { display: flex; align-items: center; gap: 5px; border: 1px solid var(--line); background: var(--card); border-radius: 8px; padding: 5px 8px; }
 #qr-url { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.45; user-select: text; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
-.feedback { flex-shrink: 0; color: var(--primary); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; max-height: 52px; overflow: auto; padding: 6px 2px 0; }
+.feedback { flex-shrink: 0; color: var(--feedback-text); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; max-height: 52px; overflow: auto; padding: 6px 2px 0; }
 
 /* Settings View */
 .settings-view { display: flex; flex-direction: column; gap: 12px; }
@@ -382,6 +387,7 @@ footer button + button::before { content: ""; position: absolute; left: 0; heigh
 .toggle-slider::before { content: ""; position: absolute; width: 16px; height: 16px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: transform 0.16s ease; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2); }
 .toggle-switch input:checked + .toggle-slider { background: var(--primary); }
 .toggle-switch input:checked + .toggle-slider::before { transform: translateX(16px); }
+.toggle-switch input:focus-visible + .toggle-slider { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
 .setting-row { width: 100%; display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 12px; background: var(--card); border: 1px solid var(--card-border); border-radius: 11px; font-size: 13px; font-weight: 500; }
 
@@ -417,6 +423,7 @@ footer button + button::before { content: ""; position: absolute; left: 0; heigh
 
 .diagnostics-view dt { color: var(--secondary); font-size: 11.5px; margin: 12px 0 3px; }
 .diagnostics-view dd { margin: 0; overflow-wrap: anywhere; line-height: 1.45; font-size: 12.5px; }
+.diag-actions { margin: 12px 0 8px; display: flex; gap: 8px; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.55; color: var(--secondary); background: var(--card); padding: 8px 10px; border-radius: 8px; }
 
 dialog { width: calc(100% - 28px); max-width: 320px; padding: 16px; background: var(--dialog-bg); color: var(--text); border: 1px solid var(--panel-border); border-radius: 12px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22); }
@@ -434,6 +441,18 @@ dialog p { font-size: 12.5px; line-height: 1.55; margin-top: 10px; color: var(--
   .metric-reset { font-size: 11px; }
 }
 
+@keyframes tokenbi-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  button { transition: background-color 0.12s ease, color 0.12s ease; }
+  button { transition: background-color 0.12s ease, color 0.12s ease, transform 0.08s ease; }
+  button:active:not(:disabled) { transform: scale(0.98); }
+  .is-spinning { animation: tokenbi-spin 0.9s linear infinite; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toggle-slider, .toggle-slider::before { transition: none !important; }
+  .is-spinning { animation: none !important; }
 }

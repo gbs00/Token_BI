@@ -11,6 +11,7 @@ from app.models.usage_snapshot import DashboardSummary, MetricCard, PageState, P
 
 
 def _write_active_account_with_snapshot(app, account_id: str, email: str, session_pct: int, weekly_pct: int) -> None:
+    # The fixture's first refresh validates the account, just as in the app.
     now = datetime.now(timezone.utc)
     app.state.container.account_service._write_accounts(
         [
@@ -18,10 +19,9 @@ def _write_active_account_with_snapshot(app, account_id: str, email: str, sessio
                 account_id=account_id,
                 account_alias=email,
                 masked_email=email,
-                status=AccountStatus.ACTIVE,
+                status=AccountStatus.PENDING,
                 session_storage_path=f"/tmp/{account_id}",
                 created_at=now,
-                last_validated_at=now,
             )
         ]
     )
@@ -50,10 +50,9 @@ def _write_active_account_with_weekly_only_snapshot(app, account_id: str, email:
                 account_id=account_id,
                 account_alias=email,
                 masked_email=email,
-                status=AccountStatus.ACTIVE,
+                status=AccountStatus.PENDING,
                 session_storage_path=f"/tmp/{account_id}",
                 created_at=now,
-                last_validated_at=now,
             )
         ]
     )
@@ -80,10 +79,9 @@ def _write_active_account_with_windows(app, account_id: str, email: str, windows
                 account_id=account_id,
                 account_alias=email,
                 masked_email=email,
-                status=AccountStatus.ACTIVE,
+                status=AccountStatus.PENDING,
                 session_storage_path=f"/tmp/{account_id}",
                 created_at=now,
-                last_validated_at=now,
             )
         ]
     )

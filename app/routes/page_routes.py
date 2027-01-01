@@ -22,7 +22,6 @@ def root(request: Request) -> RedirectResponse:
 @router.get("/dashboard", response_class=HTMLResponse)
 def dashboard_page(request: Request, account_id: Optional[str] = None) -> HTMLResponse:
     container = request.app.state.container
-    accounts = container.account_service.list_visible_accounts(preferred_account_id=account_id)
     raw_dashboard = container.get_aggregated_dashboard(account_id=account_id, viewer="dashboard")
     public_dashboard = _public_dashboard(raw_dashboard)
 
@@ -30,7 +29,6 @@ def dashboard_page(request: Request, account_id: Optional[str] = None) -> HTMLRe
         request=request,
         name="dashboard.html",
         context={
-            "accounts": accounts,
             "dashboard": public_dashboard,
             "selected_account_id": public_dashboard["account"]["account_id"] if public_dashboard.get("account") else None,
         },

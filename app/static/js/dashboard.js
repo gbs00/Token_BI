@@ -5,15 +5,20 @@
   var pendingResume = false;
   var pollingFast = false;
   var timerId = null;
-  var countdownTimerId = null;
-  var tickTimerId = null;
+  var uiTimerId = null;
   var toastTimerId = null;
+  var nextSyncDeadlineMs = null;
+  var countdownPrefix = "";
   var syncing = false;
+  var disconnected = false;
   var pageHidden = document.visibilityState === "hidden";
   var activeRequest = null;
   var requestSerial = 0;
   var layoutFrame = null;
-  var lastCardKeys = {};
+  var lastEtag = null;
+  var lastEtagKey = "";
+  var lastPayload = null;
+  var lastResetCredits = null;
 
   var CODEX_SVG =
     '<svg viewBox="29 29 122 122" width="18" height="18" fill="currentColor">' +
@@ -192,22 +197,17 @@
     return rows;
   }
 
+  function formatExactReset(targetDate) {
+    if (!targetDate || isNaN(targetDate.getTime())) return "";
+    return "预计 " + (targetDate.getMonth() + 1) + "月" + targetDate.getDate() + "日 " +
+      pad2(targetDate.getHours()) + ":" + pad2(targetDate.getMinutes()) + " 重置";
+  }
+
   function formatStoredResets(credits) {
-    if (!credits || typeof credits.available_count !== "number" || credits.available_count <= 0) return "";
-    var list = Array.isArray(credits.expires_at) ? credits.expires_at : [];
-    var now = Date.now();
-    var dates = [];
-    for (var i = 0; i < list.length; i++) {
-      var ts = Date.parse(list[i]);
-      if (!isNaN(ts) && ts > now) dates.push(ts);
+    if (window.TokenBIRefresh && typeof window.TokenBIRefresh.formatStoredResets === "function") {
+      return window.TokenBIRefresh.formatStoredResets(credits);
     }
-    dates.sort(function (a, b) { return a - b; });
-    var labels = [];
-    for (var j = 0; j < Math.min(dates.length, credits.available_count); j++) {
-      var text = formatRelativeDuration(new Date(dates[j]));
-      if (text) labels.push(text === "即将重置" ? "不足 1m" : text);
-    }
-    return labels.join(" · ");
+    return null;
   }
 
   function showToast(message, danger) {
@@ -245,44 +245,178 @@
     scheduleLayout();
   }
 
-  function buildQuotaRowEl(row, includeLegacyAttr) {
+  function patchQuotaRowEl(div, row, includeLegacyAttr) {
     var pct = row.remaining_pct;
+    var nextClass = "quota-row " + getToneClass(pct);
+    if (div.className !== nextClass) div.className = nextClass;
+    if (div.getAttribute("data-metric-key") !== row.key) div.setAttribute("data-metric-key", row.key);
+    if (includeLegacyAttr) {
+      if (div.getAttribute("data-metric-card") !== row.metric_type) div.setAttribute("data-metric-card", row.metric_type);
+    } else if (div.hasAttribute("data-metric-card")) {
+      div.removeAttribute("data-metric-card");
+    }
+
+    var labelEl = div.querySelector("[data-metric-title]");
+    if (labelEl && labelEl.textContent !== row.label) labelEl.textContent = row.label;
+
+    var cdEl = div.querySelector("[data-reset-copy]");
+    if (cdEl) {
+      if (row.reset_at) {
+        var dt = new Date(row.reset_at);
+        var rel = formatRelativeDuration(dt);
+        if (cdEl.getAttribute("data-reset-at") !== row.reset_at) cdEl.setAttribute("data-reset-at", row.reset_at);
+        if (cdEl.textContent !== rel) cdEl.textContent = rel;
+        var exact = formatExactReset(dt);
+        if (exact) {
+          if (cdEl.getAttribute("title") !== exact) cdEl.setAttribute("title", exact);
+        } else if (cdEl.hasAttribute("title")) {
+          cdEl.removeAttribute("title");
+        }
+      } else {
+        if (cdEl.hasAttribute("data-reset-at")) cdEl.removeAttribute("data-reset-at");
+        if (cdEl.hasAttribute("title")) cdEl.removeAttribute("title");
+        if (cdEl.textContent !== "") cdEl.textContent = "";
+      }
+    }
+
+    var fill = div.querySelector(".row-fill");
+    if (fill) {
+      var fillClass = "row-fill" + (pct !== null && pct > 0 && pct <= 10 ? " is-dot" : "");
+      if (fill.className !== fillClass) fill.className = fillClass;
+      var widthVal = (pct === null ? 0 : pct) + "%";
+      if (fill.style.width !== widthVal) fill.style.width = widthVal;
+    }
+
+    var pctEl = div.querySelector("[data-metric-percent]");
+    var pctText = pct === null ? "—" : pct + "%";
+    if (pctEl && pctEl.textContent !== pctText) pctEl.textContent = pctText;
+  }
+
+  function buildQuotaRowEl(row, includeLegacyAttr) {
     var div = document.createElement("div");
-    div.className = "quota-row " + getToneClass(pct);
-    div.setAttribute("data-metric-key", row.key);
-    if (includeLegacyAttr) div.setAttribute("data-metric-card", row.metric_type);
 
     var labelEl = document.createElement("span");
     labelEl.className = "row-label";
     labelEl.setAttribute("data-metric-title", "");
-    labelEl.textContent = row.label;
 
     var cdEl = document.createElement("span");
     cdEl.className = "row-countdown num";
     cdEl.setAttribute("data-reset-copy", "");
-    if (row.reset_at) {
-      cdEl.setAttribute("data-reset-at", row.reset_at);
-      cdEl.textContent = formatRelativeDuration(new Date(row.reset_at));
-    }
 
     var track = document.createElement("div");
     track.className = "row-track";
     track.setAttribute("aria-hidden", "true");
     var fill = document.createElement("div");
-    fill.className = "row-fill" + (pct !== null && pct > 0 && pct <= 10 ? " is-dot" : "");
-    fill.style.width = (pct === null ? 0 : pct) + "%";
+    fill.className = "row-fill";
     track.appendChild(fill);
 
     var pctEl = document.createElement("span");
     pctEl.className = "row-pct num";
     pctEl.setAttribute("data-metric-percent", "");
-    pctEl.textContent = pct === null ? "—" : pct + "%";
 
     div.appendChild(labelEl);
     div.appendChild(cdEl);
     div.appendChild(track);
     div.appendChild(pctEl);
+    patchQuotaRowEl(div, row, includeLegacyAttr);
     return div;
+  }
+
+  function updateCardResets(card, resets) {
+    var existing = card.querySelector("[data-reset-credits]") || card.querySelector(".card-resets");
+    if (!resets || (resets.count === 0 && resets.unknown === 0)) {
+      if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+      return;
+    }
+    if (!existing) {
+      existing = document.createElement("div");
+      existing.className = "card-resets";
+      existing.setAttribute("data-reset-credits", "");
+      existing.innerHTML = '<span class="card-resets-label"><span>存储重置</span><span class="card-resets-stale" hidden>上次记录</span></span><span class="card-resets-times num"></span>';
+      card.appendChild(existing);
+    } else if (!existing.querySelector(".card-resets-stale")) {
+      existing.setAttribute("data-reset-credits", "");
+      existing.innerHTML = '<span class="card-resets-label"><span>存储重置</span><span class="card-resets-stale" hidden>上次记录</span></span><span class="card-resets-times num"></span>';
+    }
+    var staleEl = existing.querySelector(".card-resets-stale");
+    if (staleEl) {
+      staleEl.hidden = !resets.stale;
+      if (resets.stale && resets.updatedAt) {
+        var dt = new Date(resets.updatedAt);
+        if (!isNaN(dt.getTime())) {
+          staleEl.setAttribute("title", "明细最后同步于 " + pad2(dt.getHours()) + ":" + pad2(dt.getMinutes()));
+        }
+      } else if (staleEl.hasAttribute("title")) {
+        staleEl.removeAttribute("title");
+      }
+    }
+    var timesEl = existing.querySelector(".card-resets-times");
+    if (timesEl && timesEl.textContent !== resets.summaryText) {
+      timesEl.textContent = resets.summaryText;
+    }
+  }
+
+  function patchProviderCardEl(article, cfg) {
+    var tagEl = article.querySelector("[data-provider-tag]");
+    var tagText = cfg.tag || "";
+    if (tagEl && tagEl.textContent !== tagText) tagEl.textContent = tagText;
+    updateBadge(article, cfg);
+
+    var card = article.querySelector("[data-provider-body]");
+    if (!card) return;
+
+    if (cfg.rows.length > 0) {
+      var emptyInline = card.querySelector(".provider-empty-inline");
+      if (emptyInline && emptyInline.parentNode) emptyInline.parentNode.removeChild(emptyInline);
+
+      var rowsWrap = card.querySelector("[data-provider-rows]");
+      if (!rowsWrap) {
+        rowsWrap = document.createElement("div");
+        rowsWrap.className = "quota-rows";
+        rowsWrap.setAttribute("data-provider-rows", cfg.id);
+        card.insertBefore(rowsWrap, card.firstChild);
+      }
+      var existingMap = {};
+      var currentNodes = rowsWrap.querySelectorAll("[data-metric-key]");
+      var k;
+      for (k = 0; k < currentNodes.length; k++) {
+        existingMap[currentNodes[k].getAttribute("data-metric-key")] = currentNodes[k];
+      }
+      var kept = {};
+      for (var i = 0; i < cfg.rows.length; i++) {
+        var row = cfg.rows[i];
+        kept[row.key] = true;
+        var rowEl = existingMap[row.key];
+        if (rowEl) {
+          patchQuotaRowEl(rowEl, row, cfg.id === "codex");
+        } else {
+          rowEl = buildQuotaRowEl(row, cfg.id === "codex");
+        }
+        if (rowsWrap.children[i] !== rowEl) {
+          rowsWrap.insertBefore(rowEl, rowsWrap.children[i] || null);
+        }
+      }
+      var afterNodes = rowsWrap.querySelectorAll("[data-metric-key]");
+      for (k = 0; k < afterNodes.length; k++) {
+        if (!kept[afterNodes[k].getAttribute("data-metric-key")]) {
+          if (afterNodes[k].parentNode === rowsWrap) rowsWrap.removeChild(afterNodes[k]);
+        }
+      }
+      updateCardResets(card, cfg.resets);
+    } else {
+      var staleRows = card.querySelector("[data-provider-rows]");
+      if (staleRows && staleRows.parentNode) staleRows.parentNode.removeChild(staleRows);
+      updateCardResets(card, null);
+      var emptyEl = card.querySelector(".provider-empty-inline");
+      if (!emptyEl) {
+        emptyEl = document.createElement("div");
+        emptyEl.className = "provider-empty-inline";
+        emptyEl.appendChild(document.createElement("span"));
+        card.appendChild(emptyEl);
+      }
+      var emptySpan = emptyEl.querySelector("span") || emptyEl;
+      if (emptySpan.textContent !== cfg.emptyText) emptySpan.textContent = cfg.emptyText;
+    }
   }
 
   function buildProviderCardEl(cfg) {
@@ -314,7 +448,6 @@
     var tagEl = document.createElement("span");
     tagEl.className = "provider-tag";
     tagEl.setAttribute("data-provider-tag", cfg.id);
-    tagEl.textContent = cfg.tag || "";
     titleWrap.appendChild(iconWrap);
     titleWrap.appendChild(nameEl);
     titleWrap.appendChild(tagEl);
@@ -324,43 +457,20 @@
     badgeEl.className = "provider-badge";
     badgeEl.setAttribute("data-provider-badge", cfg.id);
     head.appendChild(badgeEl);
-    updateBadge(head, cfg);
 
     var card = document.createElement("div");
     card.className = "quota-group-card";
     card.setAttribute("data-provider-body", cfg.id);
 
-    if (cfg.rows.length > 0) {
-      var rowsWrap = document.createElement("div");
-      rowsWrap.className = "quota-rows";
-      rowsWrap.setAttribute("data-provider-rows", cfg.id);
-      for (var i = 0; i < cfg.rows.length; i++) {
-        rowsWrap.appendChild(buildQuotaRowEl(cfg.rows[i], cfg.id === "codex"));
-      }
-      card.appendChild(rowsWrap);
-      if (cfg.resetsText) {
-        var resetsEl = document.createElement("div");
-        resetsEl.className = "card-resets";
-        resetsEl.innerHTML = '<span>存储重置</span><span class="card-resets-times num"></span>';
-        resetsEl.querySelector(".card-resets-times").textContent = cfg.resetsText;
-        card.appendChild(resetsEl);
-      }
-    } else {
-      var emptyInline = document.createElement("div");
-      emptyInline.className = "provider-empty-inline";
-      var span = document.createElement("span");
-      span.textContent = cfg.emptyText;
-      emptyInline.appendChild(span);
-      card.appendChild(emptyInline);
-    }
-
     article.appendChild(head);
     article.appendChild(card);
+    patchProviderCardEl(article, cfg);
     return article;
   }
 
   function updateBadge(article, cfg) {
     var badge = article.querySelector("[data-provider-badge]");
+    if (!badge) return;
     if (badge.textContent !== cfg.badge) badge.textContent = cfg.badge;
     badge.hidden = !cfg.badge;
     badge.className = "provider-badge" + (cfg.syncing ? " syncing" : "");
@@ -376,6 +486,8 @@
     var verified = showAgy && agy.availability === "available" && !agy.unverified_preview;
     var agyRows = verified ? flattenProviderGroups(agy) : [];
 
+    lastResetCredits = codexRows.length ? (payload.reset_credits || null) : null;
+
     var cards = [];
     if (codexRows.length > 0 || codexSyncing || showAgy) {
       cards.push({
@@ -385,7 +497,7 @@
         tag: payload.account && payload.account.masked_email ? payload.account.masked_email : waitingForCodex ? "同步中" : "未连接",
         badge: codexSyncing ? "更新中…" : payload.state === "stale" && codexRows.length ? "上次记录" : "",
         rows: codexRows,
-        resetsText: codexRows.length ? formatStoredResets(payload.reset_credits) : "",
+        resets: codexRows.length ? formatStoredResets(payload.reset_credits) : null,
         emptyText: waitingForCodex ? "等待同步 Codex 额度" : "未连接 Codex 账号，请在 Mac 端登录后查看额度。"
       });
     }
@@ -399,7 +511,7 @@
         syncing: agy.syncing,
         badge: agyBadge,
         rows: agyRows,
-        resetsText: "",
+        resets: null,
         emptyText: agy.message || "等待同步 Antigravity 额度"
       });
     }
@@ -408,7 +520,6 @@
     var existingEmpty = document.querySelector("[data-empty-state]");
 
     if (!cards.length) {
-      lastCardKeys = {};
       if (existingGrid && existingGrid.parentNode) existingGrid.parentNode.removeChild(existingGrid);
       if (!existingEmpty) {
         var empty = document.createElement("div");
@@ -437,30 +548,21 @@
       var existingId = existingCards[r].getAttribute("data-provider-card");
       if (!desiredIds[existingId]) {
         if (existingCards[r].parentNode === grid) grid.removeChild(existingCards[r]);
-        delete lastCardKeys[existingId];
       }
     }
 
     for (var i = 0; i < cards.length; i++) {
       var cardCfg = cards[i];
-      var cardKey = JSON.stringify([cardCfg.tag, cardCfg.rows, cardCfg.resetsText, cardCfg.rows.length ? "" : cardCfg.emptyText]);
       var currentCard = grid.querySelector('[data-provider-card="' + cardCfg.id + '"]');
-      if (currentCard && lastCardKeys[cardCfg.id] === cardKey) {
-        updateBadge(currentCard, cardCfg);
+      if (currentCard) {
+        patchProviderCardEl(currentCard, cardCfg);
         if (grid.children[i] !== currentCard) {
           grid.insertBefore(currentCard, grid.children[i] || null);
         }
-        continue;
-      }
-      var built = buildProviderCardEl(cardCfg);
-      if (currentCard && currentCard.parentNode === grid) {
-        grid.replaceChild(built, currentCard);
       } else {
-        grid.insertBefore(built, grid.children[i] || null);
+        grid.insertBefore(buildProviderCardEl(cardCfg), grid.children[i] || null);
       }
-      lastCardKeys[cardCfg.id] = cardKey;
     }
-
   }
 
   function updateDashboard(payload) {
@@ -499,12 +601,22 @@
     var nextSyncAt = payload.summary && payload.summary.next_sync_at;
     if (nextSyncAt) startCountdown(new Date(nextSyncAt).getTime(), "");
     else {
-      window.clearInterval(countdownTimerId);
+      nextSyncDeadlineMs = null;
       var countdown = document.querySelector("[data-refresh-countdown]");
       if (countdown) countdown.textContent = "--:--";
     }
     scheduleLayout();
     return Boolean(codexSyncing || (providers.antigravity && providers.antigravity.syncing));
+  }
+
+  function renderCountdownNow() {
+    if (nextSyncDeadlineMs === null) return;
+    var countdownNode = document.querySelector("[data-refresh-countdown]");
+    if (!countdownNode) return;
+    var remainingMs = Math.max(nextSyncDeadlineMs - Date.now(), 0);
+    var totalSeconds = Math.ceil(remainingMs / 1000);
+    var nextText = (countdownPrefix || "") + pad2(Math.floor(totalSeconds / 60)) + ":" + pad2(totalSeconds % 60);
+    if (countdownNode.textContent !== nextText) countdownNode.textContent = nextText;
   }
 
   function tickResets() {
@@ -515,6 +627,10 @@
       var next = formatRelativeDuration(new Date(raw));
       if (nodes[i].textContent !== next) nodes[i].textContent = next;
     }
+    if (lastResetCredits) {
+      var codexBody = document.querySelector('[data-provider-body="codex"]');
+      if (codexBody) updateCardResets(codexBody, formatStoredResets(lastResetCredits));
+    }
   }
 
   function isPageHidden() {
@@ -522,6 +638,7 @@
   }
 
   function tickClockLabels() {
+    renderCountdownNow();
     var lastSync = document.querySelector("[data-last-sync][data-updated-at]");
     if (lastSync) {
       var nextSyncText = formatLastSync(new Date(lastSync.getAttribute("data-updated-at")));
@@ -531,26 +648,15 @@
   }
 
   function startTickTimer() {
-    if (tickTimerId || isPageHidden()) return;
-    tickTimerId = window.setInterval(tickClockLabels, 1000);
+    if (uiTimerId || isPageHidden()) return;
+    uiTimerId = window.setInterval(tickClockLabels, 1000);
   }
 
   function startCountdown(deadlineMs, prefix) {
-    var countdownNode = document.querySelector("[data-refresh-countdown]");
-    if (!countdownNode) return;
-    function renderCountdown() {
-      var remainingMs = Math.max(deadlineMs - Date.now(), 0);
-      var totalSeconds = Math.ceil(remainingMs / 1000);
-      countdownNode.textContent = (prefix || "") + pad2(Math.floor(totalSeconds / 60)) + ":" + pad2(totalSeconds % 60);
-    }
-    if (countdownTimerId) {
-      window.clearInterval(countdownTimerId);
-      countdownTimerId = null;
-    }
-    renderCountdown();
-    if (!isPageHidden()) {
-      countdownTimerId = window.setInterval(renderCountdown, 1000);
-    }
+    nextSyncDeadlineMs = isFinite(deadlineMs) ? deadlineMs : null;
+    countdownPrefix = prefix || "";
+    renderCountdownNow();
+    startTickTimer();
   }
 
   function scheduleRefresh(delayMs) {
@@ -569,13 +675,9 @@
       window.clearTimeout(timerId);
       timerId = null;
     }
-    if (countdownTimerId) {
-      window.clearInterval(countdownTimerId);
-      countdownTimerId = null;
-    }
-    if (tickTimerId) {
-      window.clearInterval(tickTimerId);
-      tickTimerId = null;
+    if (uiTimerId) {
+      window.clearInterval(uiTimerId);
+      uiTimerId = null;
     }
     if (activeRequest && !activeRequest.forceRefresh) {
       activeRequest.cancel();
@@ -591,7 +693,7 @@
     fetchDashboard({ resume: true });
   }
 
-  function sendJsonRequest(url, method, timeoutMs, onDone, onFail) {
+  function sendJsonRequest(url, method, timeoutMs, etag, onDone, onFail) {
     var settled = false;
     var controller = typeof window.AbortController === "function" ? new window.AbortController() : null;
     var xhr = null;
@@ -603,37 +705,52 @@
       onFail(new Error("请求超时"));
     }, timeoutMs);
 
-    function finish(err, data) {
+    function finish(err, data, responseEtag) {
       if (settled) return;
       settled = true;
       window.clearTimeout(timeoutId);
       if (err) onFail(err);
-      else onDone(data);
+      else onDone(data, responseEtag);
     }
+
+    var reqHeaders = { Accept: "application/json" };
+    if (method === "GET" && etag) reqHeaders["If-None-Match"] = etag;
 
     if (typeof window.fetch === "function") {
       window.fetch(url, {
         method: method,
-        headers: { Accept: "application/json" },
+        headers: reqHeaders,
         cache: "no-store",
         signal: controller ? controller.signal : undefined
       }).then(function (response) {
+        var respEtag = response.headers && typeof response.headers.get === "function" ? response.headers.get("ETag") : null;
+        if (response.status === 304) {
+          finish(null, { __notModified: true }, respEtag || etag);
+          return null;
+        }
         if (!response.ok) throw new Error("Dashboard refresh failed: " + response.status);
-        return response.json();
-      }).then(function (json) {
-        finish(null, json);
-      }, function (err) {
+        return response.json().then(function (json) {
+          finish(null, json, respEtag);
+        });
+      }).then(null, function (err) {
         finish(err || new Error("网络请求失败"));
       });
     } else {
       xhr = new window.XMLHttpRequest();
       xhr.open(method, url, true);
       xhr.setRequestHeader("Accept", "application/json");
+      if (method === "GET" && etag) xhr.setRequestHeader("If-None-Match", etag);
       xhr.onreadystatechange = function () {
         if (xhr.readyState !== 4) return;
+        var respEtag = null;
+        try { respEtag = xhr.getResponseHeader("ETag"); } catch (e) { /* ignore */ }
+        if (xhr.status === 304) {
+          finish(null, { __notModified: true }, respEtag || etag);
+          return;
+        }
         if (xhr.status >= 200 && xhr.status < 300) {
           try {
-            finish(null, JSON.parse(xhr.responseText));
+            finish(null, JSON.parse(xhr.responseText), respEtag);
           } catch (parseErr) {
             finish(parseErr);
           }
@@ -664,6 +781,7 @@
   function fetchDashboard(options) {
     var forceRefresh = Boolean(options && options.forceRefresh);
     var isResume = Boolean(options && options.resume);
+    var bypassEtag = Boolean(options && options.bypassEtag);
     if (isPageHidden() && !forceRefresh && !isResume) return;
     if (forceRefresh && syncing) { showToast("正在同步，请稍候"); return; }
     if (activeRequest) {
@@ -680,19 +798,46 @@
       showToast("正在更新额度…");
     }
 
+    var etagKey = document.body.getAttribute("data-dashboard-account-id") || queryParam("account_id") || "";
+    var sendEtag = (!forceRefresh && !bypassEtag && lastPayload && lastEtag && lastEtagKey === etagKey) ? lastEtag : null;
+    var finishedSync = false;
+
     var cancelFn = sendJsonRequest(
       dashboardApiUrl(forceRefresh, isResume),
       forceRefresh ? "POST" : "GET",
       timeoutMs,
-      function (payload) {
+      sendEtag,
+      function (payload, responseEtag) {
+        finishedSync = true;
         if (serial !== requestSerial) return;
         activeRequest = null;
         if (forceRefresh) setSyncing(false);
+        if (payload && payload.__notModified) {
+          if (!lastPayload) {
+            lastEtag = null;
+            fetchDashboard({ bypassEtag: true });
+            return;
+          }
+          if (responseEtag) lastEtag = responseEtag;
+          var wasDisconnected = disconnected;
+          disconnected = false;
+          pollingFast = updateDashboard(lastPayload);
+          var settledCached = tracker.settle(lastPayload);
+          if (settledCached) showToast(settledCached.message, settledCached.danger);
+          else if (wasDisconnected) showToast("连接已恢复");
+          afterRequest();
+          return;
+        }
         if (!payload || !payload.state || !Array.isArray(payload.metrics)) {
           handleFetchError(forceRefresh);
           afterRequest();
           return;
         }
+        var recovered = disconnected;
+        disconnected = false;
+        lastPayload = payload;
+        lastEtag = responseEtag || null;
+        lastEtagKey = (payload.account && payload.account.account_id) || etagKey;
         pollingFast = updateDashboard(payload);
         if (forceRefresh && payload.refresh_requests) {
           showToast(tracker.begin(payload.refresh_requests));
@@ -702,12 +847,15 @@
             payload, payload.reset_credits, sourceLabel(payload.summary && payload.summary.source_type)
           );
           showToast(legacy.message, legacy.danger);
+        } else if (recovered) {
+          showToast("连接已恢复");
         }
         var outcome = tracker.settle(payload);
         if (outcome) showToast(outcome.message, outcome.danger);
         afterRequest();
       },
       function () {
+        finishedSync = true;
         if (serial !== requestSerial) return;
         activeRequest = null;
         if (forceRefresh) setSyncing(false);
@@ -716,16 +864,23 @@
       }
     );
 
-    activeRequest = { cancel: cancelFn, forceRefresh: forceRefresh };
+    if (!finishedSync) activeRequest = { cancel: cancelFn, forceRefresh: forceRefresh };
   }
 
   function handleFetchError(forceRefresh) {
+    disconnected = true;
     pollingFast = false;
+    nextSyncDeadlineMs = null;
+    var countdown = document.querySelector("[data-refresh-countdown]");
+    if (countdown) countdown.textContent = "重连中";
     var cards = document.querySelectorAll("[data-provider-card]");
+    var hasAnyRow = false;
     for (var i = 0; i < cards.length; i++) {
       var card = cards[i];
+      var cardHasRows = Boolean(card.querySelector("[data-metric-key]"));
+      if (cardHasRows) hasAnyRow = true;
       if (card.querySelector("[data-provider-badge].syncing")) {
-        updateBadge(card, { syncing: false, badge: card.querySelector("[data-metric-key]") ? "上次记录" : "" });
+        updateBadge(card, { syncing: false, badge: cardHasRows ? "上次记录" : "" });
       }
     }
     var toast = document.querySelector("[data-toast]");
@@ -733,12 +888,14 @@
       toast.className = "toast";
       toast.textContent = "";
     }
-    setMessageBanner("连接中断，Token BI 会自动重试并保留上次成功数据。");
+    setMessageBanner(hasAnyRow
+      ? "连接中断，Token BI 会自动重试并保留上次成功数据。"
+      : "连接中断，Token BI 正在自动重连…");
     var sourceDot = document.querySelector("[data-source-dot]");
     var sourceDetail = document.querySelector("[data-source-detail]");
     if (sourceDot) sourceDot.className = "health-dot state-stale";
     if (sourceDetail) sourceDetail.textContent = "连接中断";
-    if (forceRefresh) showToast("同步失败，已保留上次成功数据", true);
+    if (forceRefresh) showToast(hasAnyRow ? "同步失败，已保留上次成功数据" : "同步失败，请稍后重试", true);
   }
 
   function bindRefreshButton() {
@@ -746,6 +903,18 @@
     if (!refreshButton) return;
     refreshButton.addEventListener("click", function () { fetchDashboard({ forceRefresh: true }); });
   }
+
+  document.addEventListener("keydown", function (event) {
+    if (event.metaKey || event.ctrlKey || event.altKey || syncing || (event.key !== "r" && event.key !== "R")) return;
+    var target = event.target === document ? document.activeElement : event.target;
+    var tag = target && target.tagName ? target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select" || (target && target.isContentEditable)) return;
+    var editor = target && target.closest && target.closest("[contenteditable]");
+    if (editor && editor.getAttribute("contenteditable") !== "false") return;
+    if (target !== document.body && target !== document.documentElement && target !== document.querySelector("[data-refresh-link]")) return;
+    event.preventDefault();
+    fetchDashboard({ forceRefresh: true });
+  });
 
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") pauseTimers();

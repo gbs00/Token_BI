@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 from app.models.usage_snapshot import DashboardPayload, DashboardSummary, PageState
-from app.models.account import AccountRecord, same_account_identity
+from app.models.account import AccountRecord, AccountStatus, same_account_identity
 from app.services.refresh_request import refresh_request
 from app.services.latest_dashboard_store import LatestDashboardStore
 from app.services.source_errors import (
@@ -23,6 +23,7 @@ from app.services.usage_connectors import (
     ConnectorChainError,
     ConnectorFailure,
     ConnectorFailureCategory,
+    ConnectorIdentityCheck,
     ConnectorNetworkError,
     ConnectorNotApplicableError,
     ConnectorRateLimitedError,
@@ -32,6 +33,13 @@ from app.services.usage_service import AccountIdentityChangedError, UsageService
 
 
 logger = logging.getLogger(__name__)
+
+_SOURCE_CHANGED = {ConnectorFailureCategory.SOURCE_CHANGED, ConnectorFailureCategory.ACCOUNT_MISMATCH}
+_REAUTH_REQUIRED = {
+    ConnectorFailureCategory.AUTH_REQUIRED,
+    ConnectorFailureCategory.WEB_SESSION_INACTIVE,
+    ConnectorFailureCategory.NOT_APPLICABLE,
+}
 
 
 class SyncCancelledError(Exception):
@@ -96,6 +104,8 @@ class UsageSyncCoordinator:
         self._fetch_done.set()
         self._consecutive_failures = 0
 
+        # A restored snapshot still needs confirmation of the current upstream session.
+        self._confirmed_account: Optional[AccountRecord] = None
         account = self._usage_service.current_account()
         restored = self._snapshot_store.load(account)
         if restored is not None:
@@ -103,7 +113,7 @@ class UsageSyncCoordinator:
             self._current = restored.model_copy(
                 update={
                     "state": PageState.STALE,
-                    "message": "正在同步最新额度，当前展示上次成功数据。",
+                    "message": "正在确认当前 Codex 账号。",
                     "summary": restored.summary.model_copy(update={"next_sync_at": now_value}),
                 }
             )
@@ -169,11 +179,91 @@ class UsageSyncCoordinator:
                 self.last_viewer_activity_at = now
                 self._recalculate(now)
 
+    def _dashboard_from_state(
+        self,
+        *,
+        enabled: bool,
+        recovery_required: bool,
+        account: Optional[AccountRecord],
+    ) -> DashboardPayload:
+        if not enabled:
+            return self._usage_service.empty_dashboard_for_state(
+                enabled=False, recovery_required=recovery_required, account=None,
+            )
+        now = self._now()
+        self._recalculate(now)
+        current = self._current
+        if account is None:
+            if current.account is None:
+                return current
+            return self._usage_service.empty_dashboard_for_state(
+                enabled=True, recovery_required=recovery_required, account=None,
+            )
+        if not same_account_identity(current.account, account):
+            if current.account and current.account.account_id != account.account_id:
+                # A viewer selecting another account cannot evict the active job/cache.
+                return self._usage_service.empty_dashboard_for_state(
+                    enabled=True, recovery_required=recovery_required, account=account,
+                )
+            self._confirmed_account = None
+            restored = self._snapshot_store.load(account)
+            current = restored or self._usage_service.empty_dashboard_for_state(
+                enabled=True, recovery_required=recovery_required, account=account,
+            )
+            current = current.model_copy(update={"account": account})
+            if restored:
+                current = current.model_copy(update={"state": PageState.STALE})
+            self._current = current
+            self._set_due(self._retry_at or now)
+            current = self._current
+        if account.status != AccountStatus.ACTIVE:
+            self._confirmed_account = None
+        if (current.state == PageState.READY and current.summary.last_success_at
+                and (now - current.summary.last_success_at).total_seconds()
+                > self.SUCCESS_INTERVAL_SECONDS + self.SYNC_TIMEOUT_SECONDS):
+            current = current.model_copy(update={
+                "state": PageState.STALE,
+                "message": "最新额度尚未同步，当前展示上次成功数据。",
+            })
+        return current.model_copy(update={"account": account})
+
+    def _public_confirmation(self) -> Optional[AccountRecord]:
+        # Cooldown can skip the entire worker. Check the local binding without
+        # making an upstream request or holding the state lock during file I/O.
+        for _ in range(2):
+            with self._state_lock:
+                confirmed = self._confirmed_account
+                if not confirmed or not confirmed.identity_key or self._current.summary.connector_name != "codex_oauth":
+                    return confirmed
+            valid = self._usage_service.matches_local_oauth(confirmed.identity_key)
+            with self._state_lock:
+                if self._confirmed_account is not confirmed:
+                    continue  # A concurrent commit installed a different confirmation.
+                if not valid:
+                    self._confirmed_account = None
+                return self._confirmed_account
+        return None
+
     def read_snapshot(self, account_id: Optional[str] = None) -> tuple[DashboardPayload, dict]:
-        # The cached values and their running/terminal flags belong to a single instant.
+        confirmed = self._public_confirmation()
+        # The cached values and their running/terminal flags belong to a single consistent instant.
         with self._state_lock:
-            payload = self.get_dashboard(account_id)
-            enabled, revision = self._usage_service.access_state()
+            enabled, revision, recovery_required, account = self._usage_service.read_consistent_state(account_id)
+            payload = self._dashboard_from_state(
+                enabled=enabled, recovery_required=recovery_required, account=account,
+            )
+            # Keep private recovery data in _current. Never copy it into either public
+            # metrics or provider groups until this process has confirmed the identity.
+            if (confirmed is None or confirmed is not self._confirmed_account
+                    or not same_account_identity(confirmed, payload.account)):
+                payload = payload.model_copy(update={
+                    "metrics": [], "reset_credits": None,
+                    "summary": payload.summary.model_copy(update={
+                        "updated_at": None, "last_success_at": None, "last_attempt_at": None,
+                    }),
+                    "message": ("正在确认当前 Codex 账号。" if payload.state in {PageState.READY, PageState.STALE}
+                                else payload.message),
+                })
             attempt = self._attempt
             matches = bool(enabled and attempt and attempt.revision == revision
                            and same_account_identity(attempt.account, payload.account))
@@ -186,33 +276,10 @@ class UsageSyncCoordinator:
 
     def get_dashboard(self, account_id: Optional[str] = None) -> DashboardPayload:
         with self._state_lock:
-            if not self._usage_service.access_state()[0]:
-                return self._usage_service.empty_dashboard()
-            self._recalculate(self._now())
-            account = self._usage_service.current_account(account_id)
-            current = self._current
-            if account is None:
-                return current if current.account is None else self._usage_service.empty_dashboard()
-            if not same_account_identity(current.account, account):
-                if current.account and current.account.account_id != account.account_id:
-                    # A viewer selecting another account cannot evict the active job/cache.
-                    return self._usage_service.empty_dashboard().model_copy(update={"account": account})
-                restored = self._snapshot_store.load(account)
-                current = restored or self._usage_service.empty_dashboard()
-                current = current.model_copy(update={"account": account})
-                if restored:
-                    current = current.model_copy(update={"state": PageState.STALE})
-                self._current = current
-                self._set_due(self._retry_at or self._now())
-                current = self._current
-            if (current.state == PageState.READY and current.summary.last_success_at
-                    and (self._now() - current.summary.last_success_at).total_seconds()
-                    > self.SUCCESS_INTERVAL_SECONDS + self.SYNC_TIMEOUT_SECONDS):
-                current = current.model_copy(update={
-                    "state": PageState.STALE,
-                    "message": "最新额度尚未同步，当前展示上次成功数据。",
-                })
-            return current.model_copy(update={"account": account})
+            enabled, _revision, recovery_required, account = self._usage_service.read_consistent_state(account_id)
+            return self._dashboard_from_state(
+                enabled=enabled, recovery_required=recovery_required, account=account,
+            )
 
     def trigger_refresh(self, account_id: Optional[str] = None) -> dict:
         with self._state_lock:
@@ -287,6 +354,7 @@ class UsageSyncCoordinator:
 
     def _invalidate(self) -> None:
         self._generation += 1
+        self._confirmed_account = None
         if self._job:
             self._job.timer.cancel()
             self._job.done.set()
@@ -358,7 +426,7 @@ class UsageSyncCoordinator:
             except Exception:
                 logger.error("usage_sync_unhandled_error")
                 delay = self.FAILURE_RETRY_SECONDS
-            self._schedule_changed.wait(timeout=min(delay, 5.0))
+            self._schedule_changed.wait(timeout=min(delay, 30.0))
 
     def _seconds_until_next_sync(self) -> float:
         with self._state_lock:
@@ -389,12 +457,22 @@ class UsageSyncCoordinator:
             self._schedule_changed.set()
         job.done.set()
 
+    def _matches_attempt(self, job: _Attempt) -> bool:
+        return (self._attempt is job and job.generation == self._generation
+                and self._usage_service.access_state() == (True, job.revision)
+                and same_account_identity(job.account, self._usage_service.current_account(job.account_id)))
+
+    def _revoke_identity(self, job: _Attempt) -> None:
+        # A timeout prevents writes, but a late mismatch for the same attempt
+        # must still hide stale values until the next verified result.
+        with self._state_lock:
+            if self._matches_attempt(job):
+                self._confirmed_account = None
+
     @contextmanager
     def _guard(self, job: _Attempt):
         with self._state_lock:
-            if (self._job is not job or job.generation != self._generation
-                    or self._usage_service.access_state() != (True, job.revision)
-                    or not same_account_identity(job.account, self._usage_service.current_account(job.account_id))):
+            if self._job is not job or not self._matches_attempt(job):
                 raise SyncCancelledError()
             if time.monotonic() >= job.deadline:
                 self._expire(job)
@@ -425,7 +503,15 @@ class UsageSyncCoordinator:
                 # Bootstrap may replace the temporary id with a new local account.
                 job.account = self._usage_service.current_account(job.account_id)
 
-        changed = self._usage_service.pending_local_identity(job.account_id)
+        with self._guard(job):
+            previously_oauth = self._current.summary.connector_name == "codex_oauth"
+        changed, unconfirmed = self._usage_service.inspect_local_identity(
+            job.account_id, previously_oauth=previously_oauth,
+        )
+        if unconfirmed or changed is not None:
+            # A different source can still validate the binding. Hide the old values
+            # before any network request, including an offline/timeout fallback.
+            self._revoke_identity(job)
         if changed is not None:
             with self._guard(job):
                 self._current = self._usage_service.empty_dashboard()
@@ -435,17 +521,43 @@ class UsageSyncCoordinator:
             with self._guard(job):
                 self._current = pending
 
+        with self._guard(job):
+            # An empty dashboard may mean a missing or corrupt cache. Account
+            # validation survives a failed snapshot write and a process restart.
+            first_sync = (not unconfirmed and changed is None
+                          and self._current.state == PageState.EMPTY and job.account is not None
+                          and job.account.status == AccountStatus.PENDING and job.account.last_validated_at is None)
+            check = ConnectorIdentityCheck(
+                allow_local_snapshot=first_sync or (
+                    self._confirmed_account is not None and same_account_identity(self._confirmed_account, job.account)
+                ),
+                on_invalid=lambda: self._revoke_identity(job),
+                guard=lambda: self._guard(job),
+            )
         attempt_at = job.started_at
         for attempt in range(2):
             try:
                 with self._guard(job):
                     account_id = job.account_id
-                payload = self._usage_service.prepare_dashboard(account_id)
+                if attempt:
+                    changed, unconfirmed = self._usage_service.inspect_local_identity(
+                        account_id, previously_oauth=previously_oauth,
+                    )
+                    if changed is not None or unconfirmed:
+                        check.invalidate()
+                with check.observe():
+                    payload = self._usage_service.prepare_dashboard(account_id)
                 break
             except SyncCancelledError:
                 raise
             except Exception as exc:
                 failure = self._normalize_failure(exc)
+                # The primary error determines retry timing. A fallback may still
+                # report a different account. Revoke before retrying or writing status.
+                unverified = (isinstance(exc, ConnectorChainError)
+                              and any(item.invalidates_identity for item in exc.failures))
+                if unverified or failure.invalidates_identity or failure.category in _REAUTH_REQUIRED:
+                    check.invalidate()
                 if (attempt == 0 and failure.immediate_retry
                         and failure.category != ConnectorFailureCategory.RATE_LIMITED
                         and job.deadline - time.monotonic() > self.IMMEDIATE_RETRY_SECONDS
@@ -478,6 +590,7 @@ class UsageSyncCoordinator:
                 next_sync_at=completed_at + timedelta(seconds=self._scheduled_interval),
             )
             self._current = ready
+            self._confirmed_account = ready.account
             self._consecutive_failures = 0
             self._retry_at = None
         try:
@@ -527,7 +640,7 @@ class UsageSyncCoordinator:
             self._snapshot_store.clear()
         self._retry_at = next_sync_at
         page_state = self._page_state_for_failure(failure.category, has_stale=bool(current.metrics))
-        message = self._public_message(failure.category, has_stale=bool(current.metrics))
+        message = self._public_message(failure.category)
         if current.metrics:
             failed = current.model_copy(
                 update={
@@ -644,20 +757,15 @@ class UsageSyncCoordinator:
         category: ConnectorFailureCategory,
         has_stale: bool,
     ) -> PageState:
-        if category == ConnectorFailureCategory.AUTH_REQUIRED:
+        if category in _REAUTH_REQUIRED:
             return PageState.REAUTH_REQUIRED
         if category == ConnectorFailureCategory.RATE_LIMITED:
             return PageState.RATE_LIMITED
-        if category in {ConnectorFailureCategory.SOURCE_CHANGED, ConnectorFailureCategory.ACCOUNT_MISMATCH}:
+        if category in _SOURCE_CHANGED:
             return PageState.SOURCE_CHANGED
-        if category in {
-            ConnectorFailureCategory.WEB_SESSION_INACTIVE,
-            ConnectorFailureCategory.NOT_APPLICABLE,
-        }:
-            return PageState.REAUTH_REQUIRED
         return PageState.STALE if has_stale else PageState.ERROR
 
-    def _public_message(self, category: ConnectorFailureCategory, has_stale: bool = False) -> str:
+    def _public_message(self, category: ConnectorFailureCategory) -> str:
         if category == ConnectorFailureCategory.ACCOUNT_MISMATCH:
             return "数据源账号与当前绑定不一致或无法确认，请使用同一账号；未混用额度。"
         if category == ConnectorFailureCategory.AUTH_REQUIRED:
@@ -665,8 +773,7 @@ class UsageSyncCoordinator:
         if category == ConnectorFailureCategory.RATE_LIMITED:
             return "Codex 额度接口暂时限流，Token BI 将自动重试。"
         if category == ConnectorFailureCategory.SOURCE_CHANGED:
-            return ("官方额度数据格式发生变化，已保留上次成功数据。" if has_stale else
-                    "账号或官方额度数据格式发生变化，等待当前账号的有效额度。")
+            return "账号或官方额度数据格式发生变化，等待当前账号的有效额度。"
         if category in {
             ConnectorFailureCategory.WEB_SESSION_INACTIVE,
             ConnectorFailureCategory.NOT_APPLICABLE,

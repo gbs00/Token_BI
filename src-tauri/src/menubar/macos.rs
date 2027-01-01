@@ -83,9 +83,17 @@ pub(super) fn position(
         }
     };
     // AppKit frames are all logical points, even across mixed-DPI displays. Apply
-    // origin and size together before showing; do not divide by the old window scale.
-    native.setFrame_display(window_frame(tray, area, NSSize::new(width, height)), false);
-    native.invalidateShadow();
+    // origin and size together before showing; skip redundant updates if unchanged.
+    let target = window_frame(tray, area, NSSize::new(width, height));
+    let current = native.frame();
+    let unchanged = (current.origin.x - target.origin.x).abs() < 0.5
+        && (current.origin.y - target.origin.y).abs() < 0.5
+        && (current.size.width - target.size.width).abs() < 0.5
+        && (current.size.height - target.size.height).abs() < 0.5;
+    if !unchanged {
+        native.setFrame_display(target, false);
+        native.invalidateShadow();
+    }
     Ok(())
 }
 

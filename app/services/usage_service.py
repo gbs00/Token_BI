@@ -54,7 +54,7 @@ class UsageService:
         proposed = account.model_copy(update={
             "account_alias": identity if identity and identity != account.masked_email else account.account_alias,
             "masked_email": identity or account.masked_email,
-            "identity_key": connector_result.payload.get("account_identity_key"),
+            "identity_key": connector_result.payload.get("account_identity_key") or account.identity_key,
         })
         try:
             payload = self._build_ready_payload(
@@ -78,18 +78,55 @@ class UsageService:
         )
         return payload.model_copy(update={"account": account}) if account else self.empty_dashboard()
 
-    def pending_local_identity(self, account_id: Optional[str] = None) -> Optional[AccountRecord]:
+    def matches_local_oauth(self, key: str) -> bool:
+        identity = self._connector_manager.local_identity()
+        return identity is not None and not identity.expired and identity.key == key
+
+    def inspect_local_identity(
+        self, account_id: Optional[str] = None, *, previously_oauth: bool = False,
+    ) -> tuple[Optional[AccountRecord], bool]:
+        """Return a pending first binding and whether prior values must be hidden."""
         identity = self._connector_manager.local_identity()
         if identity is None:
-            return None
+            # CLI and web-only accounts normally have no local OAuth credentials.
+            return None, previously_oauth
+        if not identity.key or not identity.masked_email:
+            return None, True
         account = self._account_service.preferred_account(account_id) or self._bootstrap_account()
-        masked_email, key = identity
         # 已有绑定不随外部 App 换号；由 connector 校验并隔离其他账号。
         if account.identity_key:
-            return None
+            return None, identity.expired or account.identity_key != identity.key
         return account.model_copy(update={
-            "masked_email": masked_email, "account_alias": masked_email, "identity_key": key,
-        })
+            "masked_email": identity.masked_email, "account_alias": identity.masked_email, "identity_key": identity.key,
+        }), identity.expired
+
+    def read_consistent_state(
+        self, account_id: Optional[str] = None,
+    ) -> tuple[bool, int, bool, Optional[AccountRecord]]:
+        return self._account_service.read_consistent_state(account_id)
+
+    def empty_dashboard_for_state(
+        self,
+        *,
+        enabled: bool,
+        recovery_required: bool,
+        account: Optional[AccountRecord],
+        message: Optional[str] = None,
+    ) -> DashboardPayload:
+        if not enabled:
+            return DashboardPayload(
+                state=PageState.EMPTY,
+                message=("账号配置无法读取，已隔离原文件。请在 Mac 端点击登录账号重新连接。"
+                         if recovery_required else
+                         "已断开账号接入，请在 Mac 控制台点击登录账号恢复。"),
+                detail_links=self._detail_links(),
+            )
+        return DashboardPayload(
+            account=account,
+            state=PageState.EMPTY,
+            message=message or "等待首次同步，Token BI 将自动读取本机 Codex 登录态。",
+            detail_links=self._detail_links(),
+        )
 
     def access_state(self) -> tuple[bool, int]:
         return self._account_service.access_state()

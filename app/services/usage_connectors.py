@@ -10,16 +10,18 @@ import selectors
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Protocol
+from typing import Any, Callable, ContextManager, Iterable, NamedTuple, Optional, Protocol
 from urllib.parse import urljoin
 import httpx
 
 from app import __version__
-from app.models.account import AccountRecord, identity_key
+from app.models.account import AccountRecord, AccountStatus, identity_key
 from app.services.web_session_service import WebSessionService
 from app.services.source_errors import (
     AccountMismatchError,
@@ -45,6 +47,10 @@ class ConnectorNetworkError(ScraperUnavailableError):
         super().__init__(message)
         self.immediate_retry = immediate_retry
         self.offline = offline
+
+
+class CliAccountChangedError(AccountMismatchError, ConnectorNetworkError):
+    """Retain the CLI's retryable error contract while reporting an identity mismatch."""
 
 
 class ConnectorTimeoutError(ScraperUnavailableError):
@@ -73,6 +79,38 @@ class ConnectorFailure:
     message: str
     retry_after_seconds: Optional[float] = None
     immediate_retry: bool = False
+
+    @property
+    def invalidates_identity(self) -> bool:
+        return self.category in {
+            ConnectorFailureCategory.AUTH_REQUIRED,
+            ConnectorFailureCategory.ACCOUNT_MISMATCH,
+            ConnectorFailureCategory.SOURCE_CHANGED,
+        }
+
+
+@dataclass
+class ConnectorIdentityCheck:
+    """One refresh, including its immediate retry. Workers can overlap after cancellation."""
+
+    allow_local_snapshot: bool
+    on_invalid: Callable[[], None]
+    guard: Callable[[], ContextManager]
+
+    def invalidate(self) -> None:
+        self.allow_local_snapshot = False
+        self.on_invalid()
+
+    @contextmanager
+    def observe(self):
+        token = _identity_check.set(self)
+        try:
+            yield
+        finally:
+            _identity_check.reset(token)
+
+
+_identity_check: ContextVar[Optional[ConnectorIdentityCheck]] = ContextVar("codex_identity_check", default=None)
 
 
 class ConnectorChainError(ScraperUnavailableError):
@@ -144,6 +182,16 @@ def resolve_codex_binary(configured: str = "codex") -> Optional[str]:
     return None
 
 
+class LocalOAuthIdentity(NamedTuple):
+    masked_email: Optional[str]
+    key: Optional[str]
+    expires_at: Optional[float]
+
+    @property
+    def expired(self) -> bool:
+        return self.expires_at is not None and time.time() >= self.expires_at - 30
+
+
 class CodexOAuthConnector:
     name = "codex_oauth"
     source_type = "oauth"
@@ -156,7 +204,9 @@ class CodexOAuthConnector:
         timeout_seconds: float = 8.0,
     ) -> None:
         self._auth_paths = list(auth_paths or default_codex_auth_paths())
+        self._identity_cache: Optional[tuple[tuple, LocalOAuthIdentity]] = None
         self._usage_url = usage_url
+        self._custom_http_get = http_get is not None
         self._http_get = http_get or self._default_http_get
         self._timeout_seconds = timeout_seconds
 
@@ -167,10 +217,35 @@ class CodexOAuthConnector:
             return False
         return not self._token_expired(access_token)
 
-    def local_identity(self) -> Optional[tuple[str, str]]:
+    def _auth_version(self) -> Optional[tuple]:
+        versions = []
+        for path in self._auth_paths:
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                versions.append(None)
+            except OSError:
+                return None
+            else:
+                versions.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        return tuple(versions)
+
+    def local_identity(self) -> LocalOAuthIdentity:
+        # Public reads during backoff only stat unchanged files. Never cache tokens.
+        version = self._auth_version()
+        cached = self._identity_cache
+        if cached is not None and cached[0] == version:
+            return cached[1]
         access_token, id_token = self._read_auth_tokens()
         email = self._extract_email(id_token) or self._extract_email(access_token)
-        return (mask_identity(email), identity_key(email)) if email else None
+        identity = LocalOAuthIdentity(
+            mask_identity(email) if email else None,
+            identity_key(email) if email else None,
+            self._token_expiry(access_token),
+        )
+        if version is not None:
+            self._identity_cache = (version, identity)
+        return identity
 
     def fetch_usage(self, account: AccountRecord) -> UsageConnectorResult:
         access_token, id_token = self._read_auth_tokens()
@@ -184,28 +259,31 @@ class CodexOAuthConnector:
             "Accept": "application/json",
             "Authorization": f"Bearer {access_token}",
         }
-        payload = self._http_get(self._usage_url, headers, self._timeout_seconds)
-        normalized = normalize_usage_payload(
-            payload,
-            source_type=self.source_type,
-            source_detail="oauth_usage_api",
-        )
-        resets = normalized.get("reset_credits")
-        if resets and resets["available_count"] > 0 and resets["expires_at"] is None:
-            # Optional metadata shares this token and the existing background sync, never CLI.
-            try:
-                details = self._http_get(
-                    urljoin(self._usage_url, "rate-limit-reset-credits"),
-                    headers, min(5.0, self._timeout_seconds),
-                )
-                detailed_resets = _normalize_reset_credits(details)
-                if detailed_resets is not None:
-                    normalized["reset_credits"] = detailed_resets
-                else:
-                    logger.warning("reset_details_unavailable error_type=InvalidPayload")
-            except (ScraperUnavailableError, OSError, ValueError, TypeError) as exc:
-                # 可选明细失败不阻断额度，日志不记录响应或凭据。
-                logger.warning("reset_details_unavailable error_type=%s", type(exc).__name__)
+        if not self._custom_http_get and self._http_get == self._default_http_get:
+            normalized = self._fetch_usage_and_resets_shared_client(headers)
+        else:
+            payload = self._http_get(self._usage_url, headers, self._timeout_seconds)
+            normalized = normalize_usage_payload(
+                payload,
+                source_type=self.source_type,
+                source_detail="oauth_usage_api",
+            )
+            resets = normalized.get("reset_credits")
+            if resets and resets["available_count"] > 0 and resets["expires_at"] is None:
+                # Optional metadata shares this token and the existing background sync, never CLI.
+                try:
+                    details = self._http_get(
+                        urljoin(self._usage_url, "rate-limit-reset-credits"),
+                        headers, min(5.0, self._timeout_seconds),
+                    )
+                    detailed_resets = _normalize_reset_credits(details)
+                    if detailed_resets is not None:
+                        normalized["reset_credits"] = detailed_resets
+                    else:
+                        logger.warning("reset_details_unavailable error_type=InvalidPayload")
+                except (ScraperUnavailableError, OSError, ValueError, TypeError) as exc:
+                    # 可选明细失败不阻断额度，日志不记录响应或凭据。
+                    logger.warning("reset_details_unavailable error_type=%s", type(exc).__name__)
         account_identity = self._extract_account_identity(id_token) or self._extract_account_identity(
             access_token
         )
@@ -250,14 +328,14 @@ class CodexOAuthConnector:
             raise ScraperUnavailableError("Codex auth file is unreadable.")
         raise ConnectorNotApplicableError("Codex local auth is not available.")
 
-    def _token_expired(self, token: str) -> bool:
+    def _token_expiry(self, token: str) -> Optional[float]:
         payload = self._decode_jwt_payload(token)
-        if payload is None:
-            return False
-        exp = payload.get("exp")
-        if not isinstance(exp, (int, float)):
-            return False
-        return datetime.now(timezone.utc).timestamp() >= float(exp) - 30
+        exp = payload.get("exp") if isinstance(payload, dict) else None
+        return exp if isinstance(exp, (int, float)) else None
+
+    def _token_expired(self, token: str) -> bool:
+        expiry = self._token_expiry(token)
+        return expiry is not None and time.time() >= expiry - 30
 
     def _extract_account_identity(self, token: str) -> Optional[str]:
         email = self._extract_email(token)
@@ -287,26 +365,25 @@ class CodexOAuthConnector:
             return None
         return payload if isinstance(payload, dict) else None
 
-    def _default_http_get(self, url: str, headers: dict[str, str], timeout: float) -> dict:
+    @staticmethod
+    async def _async_get_json(
+        client: httpx.AsyncClient, url: str, headers: dict[str, str], timeout: float,
+    ) -> dict:
         async def read_response() -> bytes:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-                async with client.stream("GET", url, headers=headers) as response:
-                    response.raise_for_status()
-                    chunks = []
-                    size = 0
-                    async for chunk in response.aiter_bytes():
-                        size += len(chunk)
-                        if size > 4 * 1024 * 1024:
-                            raise AnalyticsPageChangedError("额度响应超过大小限制。")
-                        chunks.append(chunk)
-                    return b"".join(chunks)
-
-        async def fetch_with_deadline() -> bytes:
-            # 总截止时间包含连接、响应头和响应体，而非仅限制相邻字节的间隔。
-            return await asyncio.wait_for(read_response(), timeout=timeout)
+            async with client.stream("GET", url, headers=headers, timeout=timeout) as response:
+                response.raise_for_status()
+                chunks = []
+                size = 0
+                async for chunk in response.aiter_bytes():
+                    size += len(chunk)
+                    if size > 4 * 1024 * 1024:
+                        raise AnalyticsPageChangedError("额度响应超过大小限制。")
+                    chunks.append(chunk)
+                return b"".join(chunks)
 
         try:
-            raw = asyncio.run(fetch_with_deadline())
+            # 总截止时间包含连接、响应头和响应体，而非仅限制相邻字节的间隔。
+            raw = await asyncio.wait_for(read_response(), timeout=timeout)
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             if code == 401:
@@ -334,6 +411,42 @@ class CodexOAuthConnector:
             return json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise AnalyticsPageChangedError("Codex usage endpoint returned an unsupported payload.") from exc
+
+    def _fetch_usage_and_resets_shared_client(self, headers: dict[str, str]) -> dict:
+        async def run() -> dict:
+            async with httpx.AsyncClient(follow_redirects=False) as client:
+                payload = await self._async_get_json(client, self._usage_url, headers, self._timeout_seconds)
+                normalized = normalize_usage_payload(
+                    payload,
+                    source_type=self.source_type,
+                    source_detail="oauth_usage_api",
+                )
+                resets = normalized.get("reset_credits")
+                if resets and resets["available_count"] > 0 and resets["expires_at"] is None:
+                    try:
+                        details = await self._async_get_json(
+                            client,
+                            urljoin(self._usage_url, "rate-limit-reset-credits"),
+                            headers,
+                            min(5.0, self._timeout_seconds),
+                        )
+                        detailed_resets = _normalize_reset_credits(details)
+                        if detailed_resets is not None:
+                            normalized["reset_credits"] = detailed_resets
+                        else:
+                            logger.warning("reset_details_unavailable error_type=InvalidPayload")
+                    except (ScraperUnavailableError, OSError, ValueError, TypeError) as exc:
+                        logger.warning("reset_details_unavailable error_type=%s", type(exc).__name__)
+                return normalized
+
+        return asyncio.run(run())
+
+    def _default_http_get(self, url: str, headers: dict[str, str], timeout: float) -> dict:
+        async def run() -> dict:
+            async with httpx.AsyncClient(follow_redirects=False) as client:
+                return await self._async_get_json(client, url, headers, timeout)
+
+        return asyncio.run(run())
 
 
 class CodexCliRpcConnector:
@@ -373,7 +486,7 @@ class CodexCliRpcConnector:
             raise SessionExpiredError("Codex CLI is not signed in. Please complete Codex login.")
 
         if account_payload.get("account") != verified_account.get("account"):
-            raise ConnectorNetworkError("CLI 账号在采集期间发生变化，正在重新读取。", immediate_retry=True)
+            raise CliAccountChangedError("CLI 账号在采集期间发生变化，正在重新读取。", immediate_retry=True)
         normalized = normalize_usage_payload(
             rate_limit_payload,
             source_type=self.source_type,
@@ -621,7 +734,7 @@ class UsageConnectorManager:
     def connectors(self) -> list[UsageConnector]:
         return list(self._connectors)
 
-    def local_identity(self) -> Optional[tuple[str, str]]:
+    def local_identity(self) -> Optional[LocalOAuthIdentity]:
         for connector in self._connectors:
             if isinstance(connector, CodexOAuthConnector):
                 try:
@@ -632,6 +745,7 @@ class UsageConnectorManager:
 
     def fetch_usage(self, account: AccountRecord) -> UsageConnectorResult:
         failures: list[ConnectorFailure] = []
+        check = _identity_check.get()
         if self.network_available() is False:
             failure = self._to_failure("network", ConnectorNetworkError("本机网络未连接。", offline=True))
             raise ConnectorChainError(failure, [failure])
@@ -640,20 +754,34 @@ class UsageConnectorManager:
         if remaining > 0 and account_key == self._rate_limited_account:
             failure = self._to_failure("quota_api", ConnectorRateLimitedError("额度接口限流冷却中。", remaining))
             raise ConnectorChainError(failure, [failure])
+        selected = None
+        limited_until = None
         for connector in self._connectors:
+            # Local fixtures cannot authenticate a bound account or override a
+            # failed identity check. Still allow a later verified web session.
+            if connector.name == LocalCodexConnector.name and (
+                account.identity_key or account.status in {AccountStatus.EXPIRED, AccountStatus.INVALID}
+                or (account.status == AccountStatus.PENDING and account.last_validated_at is not None)
+                or (check is not None and not check.allow_local_snapshot)
+                or any(item.invalidates_identity for item in failures)
+            ):
+                continue
             try:
                 result = connector.fetch_usage(account)
                 if connector.name in {"codex_oauth", "codex_cli_rpc", "wkwebview"}:
                     key = result.payload.get("account_identity_key")
                     if not key or (account.identity_key and account.identity_key != key):
                         raise AccountMismatchError("数据源账号与当前绑定不一致或无法确认，未采纳额度。")
-                self.last_connector_errors = self._serialize_failures(failures)
-                return result
+                selected = result
+                break
             except ScraperUnavailableError as exc:
-                failures.append(self._to_failure(connector.name, exc))
+                failure = self._to_failure(connector.name, exc)
+                failures.append(failure)
+                if check is not None and failure.invalidates_identity:
+                    # A later connector can block past the deadline or return success.
+                    check.invalidate()
                 if isinstance(exc, ConnectorRateLimitedError):
-                    self._rate_limited_account = account_key
-                    self._rate_limited_until = time.monotonic() + max(20, exc.retry_after_seconds or 0)
+                    limited_until = time.monotonic() + max(20, exc.retry_after_seconds or 0)
                     break
                 if isinstance(exc, ConnectorNetworkError) and exc.offline:
                     break
@@ -669,7 +797,16 @@ class UsageConnectorManager:
                 )
                 continue
 
-        self.last_connector_errors = self._serialize_failures(failures)
+        # A cancelled worker can still finish after its replacement. Publish only
+        # this attempt's diagnostics and cooldown while the coordinator guard holds.
+        errors = self._serialize_failures(failures)
+        with check.guard() if check else nullcontext():
+            self.last_connector_errors = errors
+            if limited_until is not None:
+                self._rate_limited_account = account_key
+                self._rate_limited_until = limited_until
+        if selected is not None:
+            return selected
         if not failures:
             failures.append(
                 ConnectorFailure(

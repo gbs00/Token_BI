@@ -20,7 +20,7 @@ const CONTROL_ADDR: &str = "127.0.0.1:8790";
 const CONTROL_HEALTH_PATH: &str = "/api/app/health";
 const CONTROL_SERVICE_MARKER: &str = "token-bi-control-panel";
 const CONTROL_HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
-const CONTROL_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const CONTROL_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 struct ControlProcess {
     child: CommandChild,

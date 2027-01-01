@@ -1,6 +1,7 @@
 use super::MENUBAR_TEMPLATE;
 use serde_json::Value;
 use std::f64::consts::{PI, TAU};
+use std::time::Duration;
 
 const SIZE: u32 = 36;
 const CENTER: (f64, f64) = (17.5, 18.0);
@@ -20,6 +21,19 @@ struct Reading {
 }
 
 impl Reading {
+    fn codex_quota_visible(dashboard: &Value) -> bool {
+        let trusted =
+            |state: &Value| matches!(state.as_str(), Some("ready" | "stale" | "rate_limited"));
+        let codex = &dashboard["providers"]["codex"];
+        dashboard["account"]["status"] == "active"
+            && trusted(&dashboard["state"])
+            // The slim tray payload omits the Codex provider, the full panel payload includes it.
+            && codex["enabled"] != false
+            && codex["unverified_preview"] != true
+            && codex.get("availability").is_none_or(|value| value == "available")
+            && codex.get("state").is_none_or(trusted)
+    }
+
     fn antigravity_gemini(dashboard: &Value) -> (Option<u8>, &'static str, bool) {
         let agy = &dashboard["providers"]["antigravity"];
         if agy["enabled"] == false
@@ -65,7 +79,7 @@ impl Reading {
             return Self::default();
         }
         let (agy_gemini, agy_label, agy_stale) = Self::antigravity_gemini(dashboard);
-        if status["access_enabled"] == false || dashboard["account"]["status"] != "active" {
+        if status["access_enabled"] == false || !Self::codex_quota_visible(dashboard) {
             return Self {
                 agy_gemini,
                 agy_label,
@@ -195,16 +209,88 @@ pub(super) fn image(percent: Option<u8>) -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, SIZE, SIZE)
 }
 
+fn tray_delay(syncing: bool) -> Duration {
+    Duration::from_secs(if syncing { 3 } else { 15 })
+}
+
 #[derive(Default)]
 struct State {
     revision: u64,
+    desired: Option<Reading>,
     displayed: Option<Reading>,
+    etag: Option<(String, Reading, Duration)>,
 }
 
 impl State {
+    fn new_initialized() -> Self {
+        let initial = Reading::default();
+        Self {
+            revision: 0,
+            desired: Some(initial.clone()),
+            displayed: Some(initial),
+            etag: None,
+        }
+    }
+
     fn begin(&mut self) -> u64 {
         self.revision = self.revision.wrapping_add(1);
         self.revision
+    }
+
+    fn set_desired(&mut self, revision: u64, reading: &Reading, invalidate_etag: bool) -> bool {
+        if revision != self.revision {
+            return false;
+        }
+        if invalidate_etag {
+            self.etag = None;
+        }
+        self.desired = Some(reading.clone());
+        self.displayed.as_ref() != Some(reading)
+    }
+
+    fn not_modified_delay(&mut self, revision: u64, sent_etag: Option<&str>) -> Duration {
+        if self.revision == revision {
+            if let Some((tag, reading, delay)) = &self.etag {
+                if Some(tag.as_str()) == sent_etag && self.displayed.as_ref() == Some(reading) {
+                    return *delay;
+                }
+            }
+            self.etag = None;
+        }
+        Duration::from_millis(50)
+    }
+
+    fn commit_displayed(&mut self, reading: Reading, etag: Option<(String, Duration)>) {
+        self.etag = etag.map(|(tag, delay)| (tag, reading.clone(), delay));
+        self.displayed = Some(reading);
+    }
+
+    fn clear_codex_desired(&mut self) -> (u64, Reading) {
+        let revision = self.begin();
+        self.etag = None;
+        let base = self.desired.as_ref().or(self.displayed.as_ref());
+        let next = Reading {
+            agy_gemini: base.and_then(|r| r.agy_gemini),
+            agy_label: base.map(|r| r.agy_label).unwrap_or(""),
+            agy_stale: base.is_some_and(|r| r.agy_stale),
+            ..Reading::default()
+        };
+        self.desired = Some(next.clone());
+        (revision, next)
+    }
+
+    fn clear_antigravity_desired(&mut self) -> (u64, Reading) {
+        let revision = self.begin();
+        self.etag = None;
+        let base = self.desired.as_ref().or(self.displayed.as_ref());
+        let next = Reading {
+            percent: base.and_then(|r| r.percent),
+            label: base.map(|r| r.label).unwrap_or(""),
+            stale: base.is_some_and(|r| r.stale),
+            ..Reading::default()
+        };
+        self.desired = Some(next.clone());
+        (revision, next)
     }
 
     fn accepts(&self, revision: u64, reading: &Reading) -> bool {
@@ -214,46 +300,116 @@ impl State {
 
 #[cfg(target_os = "macos")]
 mod runtime {
-    use super::{image, Reading, State};
+    use super::{image, tray_delay, Reading, State, SIZE};
     use crate::menubar::{DesktopState, CONTROL_URL};
     use serde_json::Value;
-    use std::sync::{atomic::Ordering, Mutex};
+    use std::collections::HashMap;
+    use std::sync::{atomic::Ordering, Arc, Mutex};
     use std::time::Duration;
     use tauri::Manager;
+    use tokio::sync::Notify;
 
-    #[derive(Default)]
-    pub(crate) struct QuotaIcon(Mutex<State>);
+    pub(crate) struct QuotaIcon {
+        state: Mutex<State>,
+        icon_cache: Mutex<HashMap<Option<u8>, Vec<u8>>>,
+        wake: Arc<Notify>,
+    }
+
+    impl Default for QuotaIcon {
+        fn default() -> Self {
+            Self {
+                state: Mutex::new(State::new_initialized()),
+                icon_cache: Mutex::new(HashMap::new()),
+                wake: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    fn cached_image(app: &tauri::AppHandle, percent: Option<u8>) -> tauri::image::Image<'static> {
+        let quota = app.state::<QuotaIcon>();
+        let mut cache = quota.icon_cache.lock().unwrap();
+        let rgba = cache
+            .entry(percent)
+            .or_insert_with(|| image(percent).rgba().to_vec())
+            .clone();
+        tauri::image::Image::new_owned(rgba, SIZE, SIZE)
+    }
+
+    pub(crate) fn wake(app: &tauri::AppHandle) {
+        app.state::<QuotaIcon>().wake.notify_one();
+    }
 
     pub(crate) fn begin(app: &tauri::AppHandle) -> u64 {
-        app.state::<QuotaIcon>().0.lock().unwrap().begin()
+        app.state::<QuotaIcon>().state.lock().unwrap().begin()
     }
 
     pub(crate) fn clear(app: &tauri::AppHandle) {
-        complete(app, begin(app), None);
+        let revision = {
+            let quota = app.state::<QuotaIcon>();
+            let mut state = quota.state.lock().unwrap();
+            state.etag = None;
+            state.begin()
+        };
+        complete(app, revision, None);
     }
 
     pub(crate) fn clear_codex(app: &tauri::AppHandle) {
-        let revision = begin(app);
-        let current = app.state::<QuotaIcon>().0.lock().unwrap().displayed.clone();
-        let next = Reading {
-            agy_gemini: current.as_ref().and_then(|r| r.agy_gemini),
-            agy_label: current.as_ref().map(|r| r.agy_label).unwrap_or(""),
-            agy_stale: current.as_ref().is_some_and(|r| r.agy_stale),
-            ..Reading::default()
-        };
-        apply_reading(app, revision, next);
+        let (revision, next) = app
+            .state::<QuotaIcon>()
+            .state
+            .lock()
+            .unwrap()
+            .clear_codex_desired();
+        apply_reading(app, revision, next, None);
+    }
+
+    pub(crate) fn clear_antigravity(app: &tauri::AppHandle) {
+        let (revision, next) = app
+            .state::<QuotaIcon>()
+            .state
+            .lock()
+            .unwrap()
+            .clear_antigravity_desired();
+        apply_reading(app, revision, next, None);
     }
 
     pub(crate) fn complete(app: &tauri::AppHandle, revision: u64, status: Option<&Value>) {
-        let reading = status.map(Reading::from_status).unwrap_or_default();
-        apply_reading(app, revision, reading);
+        complete_with_etag(app, revision, status, None, true);
     }
 
-    fn apply_reading(app: &tauri::AppHandle, revision: u64, reading: Reading) {
+    fn complete_with_etag(
+        app: &tauri::AppHandle,
+        revision: u64,
+        status: Option<&Value>,
+        etag: Option<(String, Duration)>,
+        invalidate_etag: bool,
+    ) {
+        let reading = status.map(Reading::from_status).unwrap_or_default();
+        let should_dispatch = {
+            let quota = app.state::<QuotaIcon>();
+            let mut state = quota.state.lock().unwrap();
+            let needs_apply = state.set_desired(revision, &reading, invalidate_etag);
+            if !needs_apply && !invalidate_etag && status.is_some() && state.revision == revision {
+                // Displayed already matches this exact reading; bind the fresh ETag directly.
+                state.commit_displayed(reading.clone(), etag.clone());
+            }
+            needs_apply
+        };
+        if should_dispatch {
+            apply_reading(app, revision, reading, etag);
+        }
+    }
+
+    fn apply_reading(
+        app: &tauri::AppHandle,
+        revision: u64,
+        reading: Reading,
+        etag_to_commit: Option<(String, Duration)>,
+    ) {
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             let quota = handle.state::<QuotaIcon>();
-            let mut state = quota.0.lock().unwrap();
+            let mut state = quota.state.lock().unwrap();
             if !state.accepts(revision, &reading) {
                 return;
             }
@@ -262,7 +418,7 @@ mod runtime {
             };
             let result = (|| -> Result<(), String> {
                 if state.displayed.as_ref().map(|r| r.percent) != Some(reading.percent) {
-                    let image = image(reading.percent);
+                    let image = cached_image(&handle, reading.percent);
                     tray.with_inner_tray_icon(move |inner| {
                         // set_icon 会清除模板标记，必须原子替换，避免深色模式黑色闪烁。
                         let icon = image.try_into().map_err(|e: tauri::Error| e.to_string())?;
@@ -276,48 +432,137 @@ mod runtime {
                     .map_err(|e| e.to_string())
             })();
             match result {
-                Ok(()) => state.displayed = Some(reading),
-                Err(error) => eprintln!("Token BI quota icon: {error}"),
+                Ok(()) => state.commit_displayed(reading, etag_to_commit),
+                Err(error) => {
+                    state.etag = None;
+                    eprintln!("Token BI quota icon: {error}");
+                }
             }
         });
     }
 
+    enum TrayFetch {
+        NotModified,
+        Payload { body: Value, etag: Option<String> },
+        Error,
+    }
+
+    async fn fetch_tray_status(
+        client: &reqwest::Client,
+        etag: Option<&str>,
+        use_legacy: &mut bool,
+    ) -> TrayFetch {
+        let path = if *use_legacy {
+            "api/usage-status"
+        } else {
+            "api/tray-status"
+        };
+        let mut req = client
+            .get(format!("{CONTROL_URL}{path}"))
+            .timeout(Duration::from_secs(6));
+        if !*use_legacy {
+            if let Some(tag) = etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+            }
+        }
+        let response = match req.send().await {
+            Ok(resp) => resp,
+            Err(_) => return TrayFetch::Error,
+        };
+        if !*use_legacy
+            && matches!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            )
+        {
+            *use_legacy = true;
+            return Box::pin(fetch_tray_status(client, None, use_legacy)).await;
+        }
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return TrayFetch::NotModified;
+        }
+        if !response.status().is_success() {
+            return TrayFetch::Error;
+        }
+        let next_etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        match response.json::<Value>().await {
+            Ok(body) => TrayFetch::Payload {
+                body,
+                etag: next_etag,
+            },
+            Err(_) => TrayFetch::Error,
+        }
+    }
+
     pub(crate) fn start(app: &tauri::AppHandle) {
         let app = app.clone();
+        let wake = app.state::<QuotaIcon>().wake.clone();
         tauri::async_runtime::spawn(async move {
+            let mut use_legacy = false;
             loop {
+                let mut next_delay = tray_delay(false);
                 let desktop = app.state::<DesktopState>();
                 let ready = desktop.bootstrap.lock().unwrap()["phase"] == "ready";
                 let visible = app
                     .get_webview_window("main")
                     .is_some_and(|w| w.is_visible().unwrap_or(false));
-                // 展开时使用 panel_action 返回的同一份数据，收起时只读本机缓存。
+                // 展开时使用 panel_action 返回的同一份数据，收起时只读本机轻量快照。
                 if ready && !visible && !desktop.shutdown.load(Ordering::SeqCst) {
-                    let revision = begin(&app);
-                    let result = async {
-                        desktop
-                            .client
-                            .get(format!("{CONTROL_URL}api/usage-status"))
-                            .timeout(Duration::from_secs(6))
-                            .send()
-                            .await?
-                            .error_for_status()?
-                            .json::<Value>()
-                            .await
+                    let (revision, sent_etag) = {
+                        let quota = app.state::<QuotaIcon>();
+                        let mut state = quota.state.lock().unwrap();
+                        let tag = state.etag.as_ref().map(|(t, ..)| t.clone());
+                        (state.begin(), tag)
+                    };
+                    let fetched =
+                        fetch_tray_status(&desktop.client, sent_etag.as_deref(), &mut use_legacy)
+                            .await;
+                    let still_hidden = !app
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false));
+                    if !desktop.shutdown.load(Ordering::SeqCst) && still_hidden {
+                        match fetched {
+                            TrayFetch::NotModified => {
+                                next_delay = app
+                                    .state::<QuotaIcon>()
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .not_modified_delay(revision, sent_etag.as_deref());
+                            }
+                            TrayFetch::Payload { body, etag } => {
+                                next_delay = tray_delay(body["syncing"] == true);
+                                complete_with_etag(
+                                    &app,
+                                    revision,
+                                    Some(&body),
+                                    etag.map(|tag| (tag, next_delay)),
+                                    false,
+                                );
+                            }
+                            TrayFetch::Error => {
+                                next_delay = Duration::from_secs(5);
+                                complete(&app, revision, None);
+                            }
+                        }
                     }
-                    .await;
-                    if !desktop.shutdown.load(Ordering::SeqCst) {
-                        complete(&app, revision, result.as_ref().ok());
-                    }
+                } else if !ready {
+                    next_delay = Duration::from_secs(3);
                 }
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                let _ = tokio::time::timeout(next_delay, wake.notified()).await;
             }
         });
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use runtime::{begin, clear, clear_codex, complete, start, QuotaIcon};
+pub(super) use runtime::{
+    begin, clear, clear_antigravity, clear_codex, complete, start, wake, QuotaIcon,
+};
 
 #[cfg(test)]
 mod tests {
@@ -387,6 +632,34 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_codex_never_draws_a_ring_or_leaks_into_the_tooltip() {
+        let mut value = status(json!([{"metric_type":"session","remaining_pct":88}]));
+        value["dashboard"]["providers"]["antigravity"] = json!({
+            "availability":"available", "state":"ready",
+            "groups":[{"group_id":"gemini","metrics":[{"metric_type":"session","remaining_pct":42}]}]
+        });
+        for (account, state, provider) in [
+            ("active", "source_changed", json!({})),
+            ("active", "reauth_required", json!({})),
+            ("pending", "ready", json!({})),
+            ("expired", "stale", json!({})),
+            ("invalid", "ready", json!({})),
+            ("active", "ready", json!({"state":"source_changed"})),
+            ("active", "stale", json!({"unverified_preview":true})),
+            ("active", "ready", json!({"enabled":false})),
+        ] {
+            value["dashboard"]["account"]["status"] = json!(account);
+            value["dashboard"]["state"] = json!(state);
+            value["dashboard"]["providers"]["codex"] = provider;
+            let reading = Reading::from_status(&value);
+            assert_eq!(reading.percent, None);
+            assert_eq!(image(reading.percent).rgba(), image(None).rgba());
+            assert!(!reading.tooltip().contains("88%"));
+            assert!(reading.tooltip().contains("Antigravity Gemini 5h 42%"));
+        }
+    }
+
+    #[test]
     fn stale_keeps_the_same_percentage_but_labels_it_as_cached() {
         let mut value = status(json!([{"metric_type":"weekly","remaining_pct":60}]));
         let ready = Reading::from_status(&value);
@@ -417,6 +690,95 @@ mod tests {
         let logout = state.begin();
         assert!(!state.accepts(current, &reading));
         assert!(state.accepts(logout, &Reading::default()));
+    }
+
+    #[test]
+    fn concurrent_codex_logout_and_antigravity_disable_cannot_resurrect_codex() {
+        let mut state = State::default();
+        let initial = Reading {
+            percent: Some(80),
+            label: "5h 额度",
+            stale: false,
+            agy_gemini: Some(60),
+            agy_label: "5h",
+            agy_stale: false,
+        };
+        let rev0 = state.begin();
+        assert!(state.set_desired(rev0, &initial, false));
+        state.commit_displayed(initial, Some(("\"abc\"".into(), tray_delay(false))));
+
+        // Codex logs out, main thread has NOT applied yet; then Antigravity disables.
+        let (rev_codex, after_codex) = state.clear_codex_desired();
+        assert_eq!(after_codex.percent, None);
+        assert_eq!(after_codex.agy_gemini, Some(60));
+        assert_eq!(state.etag, None);
+
+        let (rev_agy, after_both) = state.clear_antigravity_desired();
+        assert_eq!(after_both.percent, None);
+        assert_eq!(after_both.agy_gemini, None);
+        assert_eq!(after_both, Reading::default());
+        assert!(!state.accepts(rev_codex, &after_codex));
+        assert!(state.accepts(rev_agy, &after_both));
+    }
+
+    #[test]
+    fn valid_304_keeps_syncing_cadence_until_a_new_payload_confirms_idle() {
+        let mut state = State::new_initialized();
+        let reading = Reading::from_status(&status(
+            json!([{"metric_type":"session","remaining_pct":42}]),
+        ));
+        for (tag, syncing, seconds) in [("busy", true, 3), ("idle", false, 15)] {
+            state.commit_displayed(reading.clone(), Some((tag.into(), tray_delay(syncing))));
+            for _ in 0..2 {
+                let rev = state.begin();
+                assert_eq!(
+                    state.not_modified_delay(rev, Some(tag)),
+                    Duration::from_secs(seconds)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn etag_is_invalidated_by_panel_updates_and_must_match_displayed_reading() {
+        let mut state = State::default();
+        let initial = Reading {
+            percent: Some(50),
+            label: "5h 额度",
+            stale: false,
+            agy_gemini: None,
+            agy_label: "",
+            agy_stale: false,
+        };
+        let r1 = state.begin();
+        state.set_desired(r1, &initial, false);
+        state.commit_displayed(initial.clone(), Some(("\"e1\"".into(), tray_delay(false))));
+        assert_eq!(
+            state.not_modified_delay(r1, Some("\"e1\"")),
+            Duration::from_secs(15)
+        );
+
+        // Panel-driven update invalidates ETag so a subsequent 304 cannot skip rendering.
+        let updated = Reading {
+            percent: Some(40),
+            ..initial.clone()
+        };
+        let r2 = state.begin();
+        assert!(state.set_desired(r2, &updated, true));
+        assert_eq!(
+            state.not_modified_delay(r2, Some("\"e1\"")),
+            Duration::from_millis(50)
+        );
+        assert_eq!(state.etag, None);
+
+        // Even if an ETag is present, a mismatch between its bound reading and displayed must reject 304.
+        state.displayed = Some(initial);
+        state.etag = Some(("\"e2\"".into(), updated, tray_delay(true)));
+        assert_eq!(
+            state.not_modified_delay(r2, Some("\"e2\"")),
+            Duration::from_millis(50)
+        );
+        assert!(state.etag.is_none());
     }
 
     #[test]

@@ -67,6 +67,8 @@ def test_failed_sync_http_200_never_shows_success_toast(page, state):
                          % json.dumps(dashboard_payload(state)))
     page.goto("http://tokenbi.test/dashboard")
     page.locator("[data-refresh-link]").click()
+    # The interim progress toast is also visible. Check the result after the POST settles.
+    page.locator('[data-refresh-link][aria-busy="false"]').wait_for()
     page.wait_for_function("document.querySelector('[data-toast]').classList.contains('show')")
     assert "额度已同步" not in page.locator("[data-toast]").inner_text()
     assert "danger" in page.locator("[data-toast]").get_attribute("class")
@@ -275,3 +277,113 @@ def test_disconnect_stops_provider_badges_until_recovery(page, with_rows):
     assert page.locator("[data-provider-badge]:visible").count() == (2 if with_rows else 0)
     page.evaluate("window.offline = false; window.dispatchEvent(new Event('online'))")
     assert page.locator(".provider-badge.syncing").count() == 2
+
+
+def test_refresh_key_skips_editable_elements_and_descendants(page):
+    page.add_init_script("""
+      window.posts = 0;
+      window.fetch = (url, options) => {
+        if (options.method === 'POST') ++window.posts;
+        return Promise.resolve(new Response(JSON.stringify(%s)));
+      };
+    """ % json.dumps(dashboard_payload()))
+    page.goto("http://tokenbi.test/dashboard")
+    page.locator("[data-metric-card='weekly']").wait_for()
+    page.evaluate("""() => {
+      const editor = document.createElement('div');
+      editor.contentEditable = 'true';
+      editor.innerHTML = '<span>editable child</span>';
+      document.body.appendChild(editor);
+    }""")
+    page.locator("[contenteditable]").press("r")
+    assert page.evaluate("window.posts") == 0
+    assert page.locator("[contenteditable] span").evaluate("""el => {
+      Object.defineProperty(el, 'isContentEditable', { value: undefined });
+      return el.dispatchEvent(new KeyboardEvent('keydown', { key: 'R', bubbles: true, cancelable: true }));
+    }""")
+    assert page.evaluate("window.posts") == 0
+    page.evaluate("""() => {
+        const control = document.createElement('button');
+        control.id = 'other-control';
+        document.body.appendChild(control);
+    }""")
+    page.locator("#other-control").press("r")
+    assert page.evaluate("window.posts") == 0
+    page.locator("[data-refresh-link]").press("r")
+    assert page.evaluate("window.posts") == 1
+
+
+def test_dashboard_adopts_ssr_cards_patches_rows_in_place_and_shows_unknown_resets(page):
+    page.add_init_script("""
+      window.quota = %s;
+      window.quota.reset_credits = { available_count: 2, expires_at: [null, null], details_stale: true };
+      window.fetch = () => Promise.resolve(new Response(JSON.stringify(window.quota)));
+    """ % json.dumps(dashboard_payload()))
+    page.goto("http://tokenbi.test/dashboard")
+    page.locator("[data-metric-card='weekly']").wait_for()
+    assert page.locator(".card-resets-times").inner_text() == "到期时间暂未同步"
+    assert page.locator(".card-resets-stale").is_visible()
+    assert page.locator(".card-resets-stale").evaluate("el => getComputedStyle(el).marginLeft") == "5px"
+    page.evaluate("window.origCard = document.querySelector('[data-provider-card=\"codex\"]'); window.origRow = document.querySelector('[data-metric-card=\"weekly\"]');")
+    page.evaluate("window.quota.metrics[0].remaining_pct = 41;")
+    page.clock.run_for(15100)
+    assert page.locator("[data-metric-percent]").inner_text() == "41%"
+    assert page.evaluate("window.origCard === document.querySelector('[data-provider-card=\"codex\"]')")
+    assert page.evaluate("window.origRow === document.querySelector('[data-metric-card=\"weekly\"]')")
+
+
+@pytest.mark.parametrize("use_xhr", [False, True])
+def test_dashboard_304_recovers_after_disconnect_on_fetch_and_xhr(page, use_xhr):
+    page.add_init_script("""
+      const useXhr = %s;
+      const data = %s;
+      data.summary.next_sync_at = new Date(Date.now() + 60000).toISOString();
+      window.mode = 'ok';
+      window.saw304 = 0;
+      if (useXhr) {
+        window.fetch = undefined;
+        window.XMLHttpRequest = function () {
+          this.headers = {};
+          this.open = (m, u) => { this.method = m; this.url = u; };
+          this.setRequestHeader = (k, v) => { this.headers[k] = v; };
+          this.getResponseHeader = k => k.toLowerCase() === 'etag' ? '"v1"' : null;
+          this.abort = () => {};
+          this.send = () => {
+            Promise.resolve().then(() => {
+              if (window.mode === 'offline') { this.onerror && this.onerror(); return; }
+              this.readyState = 4;
+              if (window.mode === '304' && this.headers['If-None-Match'] === '"v1"') {
+                window.saw304++;
+                this.status = 304; this.responseText = '';
+              } else {
+                this.status = 200; this.responseText = JSON.stringify(data);
+              }
+              this.onreadystatechange && this.onreadystatechange();
+            });
+          };
+        };
+      } else {
+        window.fetch = async (url, opts) => {
+          if (window.mode === 'offline') throw new Error('offline');
+          if (window.mode === '304' && opts.headers && opts.headers['If-None-Match'] === '"v1"') {
+            window.saw304++;
+            return new Response(null, { status: 304, headers: { ETag: '"v1"' } });
+          }
+          return new Response(JSON.stringify(data), { status: 200, headers: { ETag: '"v1"' } });
+        };
+      }
+    """ % (json.dumps(use_xhr), json.dumps(dashboard_payload())))
+    page.goto("http://tokenbi.test/dashboard")
+    assert page.locator("[data-metric-percent]").inner_text() == "82%"
+    page.evaluate("window.mode = 'offline'")
+    page.clock.run_for(15100)
+    assert "连接中断" in page.locator("[data-message-banner]").inner_text()
+    assert page.locator("[data-refresh-countdown]").inner_text() == "重连中"
+    page.evaluate("window.mode = '304'; window.dispatchEvent(new Event('online'))")
+    page.wait_for_function("window.saw304 >= 1")
+    assert page.locator("[data-message-banner]").count() == 0
+    assert page.locator("[data-source-detail]").inner_text() == "已连接"
+    assert "连接已恢复" in page.locator("[data-toast]").inner_text()
+    # Verify subsequent periodic polls still fire and hit 304 cleanly.
+    page.clock.run_for(15100)
+    assert page.evaluate("window.saw304 >= 2")

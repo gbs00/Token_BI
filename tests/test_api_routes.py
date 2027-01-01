@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.models.account import AccountRecord, AccountStatus
 from app.models.browser_session import BrowserSessionSnapshot, BrowserSessionState
-from app.services.source_errors import AnalyticsPageChangedError
+from app.services.source_errors import AccountMismatchError, AnalyticsPageChangedError
 from app.services.usage_connectors import ConnectorNetworkError, ConnectorTimeoutError, UsageConnectorResult
 
 
@@ -548,10 +548,9 @@ def test_dashboard_api_maps_demo_query_to_real_visible_account(app) -> None:
                 account_id="acc_real_active",
                 account_alias="user****@example.com",
                 masked_email="user****@example.com",
-                status=AccountStatus.ACTIVE,
+                status=AccountStatus.PENDING,
                 session_storage_path="/tmp/acc_real_active",
                 created_at=now,
-                last_validated_at=now,
             ),
         ]
     )
@@ -606,6 +605,561 @@ def test_aggregate_preserves_codex_top_level_and_excludes_internal_data(app, agy
     assert payload["providers"]["antigravity"]["groups"][0]["metrics"][0]["remaining_pct"] == 45
     assert payload["providers"]["antigravity"]["account_label"] == "test****@example.test"
     assert agy_stub.check_login_status.return_value.identity_key not in json.dumps(payload)
+
+
+def _assert_codex_history_hidden(app, monkeypatch, previous_etag):
+    from scripts import control_panel
+
+    client = TestClient(app, client=("192.0.2.10", 54321))
+    response = client.get("/api/v1/dashboard", headers={"If-None-Match": previous_etag})
+    assert response.status_code == 200 and response.headers["etag"] != previous_etag
+    html = client.get("/dashboard").text
+    for marker in ("data-metric-card=", "data-reset-credits", "data-reset-at=", "data-updated-at=", "86%", "72%"):
+        assert marker not in html
+    local = local_client(app)
+    runtime = local.get("/api/v1/runtime-status?viewer=panel").json()
+    assert not runtime["usage"]["has_data"]
+    assert runtime["usage"]["updated_at"] is runtime["usage"]["source_updated_at"] is None
+    monkeypatch.setattr(control_panel, "_main_server_running", lambda: (True, "123"))
+    monkeypatch.setattr(control_panel, "_main_runtime_status", lambda: local.get("/api/v1/runtime-status").json())
+    assert control_panel._tray_status_payload()["dashboard"]["metrics"] == []
+    for result in (response.json(), runtime["dashboard"], client.post("/api/v1/dashboard/refresh").json(),
+                   client.post("/api/v1/dashboard/refresh?async_mode=1").json()):
+        codex = result["providers"]["codex"]
+        assert result["metrics"] == codex["groups"] == []
+        for section in (result, codex):
+            assert section["reset_credits"] is None
+            assert all(section["summary"][key] is None for key in ("updated_at", "last_success_at", "last_attempt_at"))
+
+
+@pytest.mark.parametrize("reason", ["pending", "expired", "invalid", "source_changed", "mismatch"])
+def test_codex_unconfirmed_history_stays_private_across_restart_and_offline_retry(app, monkeypatch, reason):
+    from app.services.usage_sync_coordinator import UsageSyncCoordinator
+
+    account_id = _create_account_with_context(app)
+    container = app.state.container
+    path = container.settings.runtime_local_connector_dir / f"{account_id}.json"
+    data = json.loads(path.read_text())
+    data["rate_limit_reset_credits"] = {"available_count": 1, "credits": [
+        {"id": "reset-1", "reset_type": "codex_rate_limits", "status": "available", "expires_at": "2031-01-01T00:00:00Z"},
+    ]}
+    path.write_text(json.dumps(data))
+    sync = container.usage_sync_coordinator
+    ready = sync.refresh(account_id)
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    assert before.json()["reset_credits"]["expires_at"] and before.json()["metrics"]
+    assert "data-reset-credits" in client.get("/dashboard").text
+    failure = ConnectorNetworkError("offline")
+
+    def fail(_account):
+        raise failure
+
+    monkeypatch.setattr(container.usage_connector_manager, "fetch_usage", fail)
+    if reason in {"source_changed", "mismatch"}:
+        failure = AccountMismatchError("mismatch") if reason == "mismatch" else AnalyticsPageChangedError("changed")
+        assert sync.refresh().state.value == "source_changed"
+    else:
+        container.account_service.update_account_status(account_id, reason)
+    assert sync.get_dashboard().metrics == ready.metrics  # Private recovery cache stays intact.
+    _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+
+    failure = ConnectorNetworkError("offline")
+    sync.resume()
+    assert sync.refresh().state.value == "stale"
+    _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+    restored = UsageSyncCoordinator(container.usage_service, container.latest_dashboard_store)
+    monkeypatch.setattr(container, "usage_sync_coordinator", restored)
+    assert restored.get_dashboard().metrics == ready.metrics
+    _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+
+    def revalidated(_account):
+        return UsageConnectorResult("wkwebview", "web_session", "wkwebview_json", {
+            **data, "account_identity_key": "a" * 64,
+        })
+
+    monkeypatch.setattr(container.usage_connector_manager, "fetch_usage", revalidated)
+    restored.resume()
+    assert restored.refresh().state.value == "ready"
+    recovered = client.get("/api/v1/dashboard").json()
+    assert recovered["summary"]["connector_name"] == "wkwebview"
+    assert recovered["metrics"] == [
+        {**metric, "source_type": "web_session", "source_detail": "wkwebview_json"}
+        for metric in before.json()["metrics"]
+    ]
+
+
+def test_same_account_network_error_keeps_public_codex_quota(app, monkeypatch):
+    account_id = _create_account_with_context(app)
+    container = app.state.container
+    container.usage_sync_coordinator.refresh(account_id)
+    client = local_client(app)
+    ready = client.get("/api/v1/dashboard").json()
+
+    def offline(_account):
+        raise ConnectorNetworkError("offline")
+
+    monkeypatch.setattr(container.usage_connector_manager, "fetch_usage", offline)
+    stale = client.post("/api/v1/dashboard/refresh").json()
+    assert stale["state"] == "stale" and stale["metrics"] == ready["metrics"]
+    assert stale["providers"]["codex"]["groups"] == ready["providers"]["codex"]["groups"]
+    assert stale["summary"]["last_success_at"] == ready["summary"]["last_success_at"]
+    assert "86%" in client.get("/dashboard").text
+
+
+@pytest.mark.parametrize("reason", ["fallback_mismatch", "secondary_expired", "expired_write_failed"])
+def test_codex_identity_failure_cannot_be_masked_by_another_error(app, monkeypatch, reason):
+    from app.services.source_errors import SessionExpiredError
+    from app.services.usage_connectors import ConnectorChainError, ConnectorFailure, ConnectorFailureCategory
+
+    container = app.state.container
+    container.usage_sync_coordinator.refresh(_create_account_with_context(app))
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    assert before.json()["metrics"]
+
+    def fail(_account):
+        if reason == "expired_write_failed":
+            raise SessionExpiredError("expired")
+        primary = ConnectorFailure("codex_cli_rpc", ConnectorFailureCategory.NETWORK_ERROR, "Network", "offline")
+        if reason == "secondary_expired":
+            alternate = ConnectorFailure("codex_oauth", ConnectorFailureCategory.AUTH_REQUIRED, "SessionExpired", "expired")
+        else:
+            alternate = ConnectorFailure("wkwebview", ConnectorFailureCategory.ACCOUNT_MISMATCH, "AccountMismatch", "changed")
+        raise ConnectorChainError(primary, [primary, alternate])
+
+    def write_failed(*_args, **_kwargs):
+        raise OSError("fixture write failure")
+
+    monkeypatch.setattr(container.usage_connector_manager, "fetch_usage", fail)
+    monkeypatch.setattr(container.usage_service, "mark_account_expired", write_failed)
+    assert client.post("/api/v1/dashboard/refresh").json()["metrics"] == []
+    _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+
+
+@pytest.mark.parametrize("mode", ["offline", "cooldown", "fallback"])
+@pytest.mark.parametrize("identity", ["changed", "expired", "unknown", "removed", "same"])
+def test_oauth_identity_checked_before_offline_cooldown_and_local_fallback(app, monkeypatch, mode, identity):
+    import time
+    from app.services.usage_connectors import CodexOAuthConnector, LocalCodexConnector
+    from test_usage_connectors import _build_unsigned_jwt
+
+    container = app.state.container
+    account_id = _create_account_with_context(app)
+    manager = container.usage_connector_manager
+    path = container.settings.codex_auth_paths[0]
+    calls = []
+
+    def login(**claims):
+        path.write_text(json.dumps({"tokens": {"access_token": _build_unsigned_jwt(claims)}}))
+
+    def get(*_args):
+        calls.append(1)
+        if len(calls) > 1:
+            raise ConnectorNetworkError("offline")
+        return {"weekly_remaining_pct": 72}
+
+    login(email="same.one@example.test")
+    monkeypatch.setattr(manager, "_connectors", [
+        CodexOAuthConnector(auth_paths=[path], http_get=get),
+        LocalCodexConnector(container.settings.runtime_local_connector_dir),
+    ])
+    ready = container.usage_sync_coordinator.refresh(account_id)
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    assert ready.account.identity_key and ready.metrics
+    if identity == "changed":
+        login(email="same.two@example.test")
+    elif identity == "expired":
+        login(email="same.one@example.test", exp=1)
+    elif identity == "unknown":
+        login(sub="unknown")
+    elif identity == "removed":
+        path.unlink()
+    monkeypatch.setattr(manager, "network_available", lambda: mode != "offline")
+    if mode == "cooldown":
+        monkeypatch.setattr(manager, "_rate_limited_account", ready.account.identity_key)
+        monkeypatch.setattr(manager, "_rate_limited_until", time.monotonic() + 60)
+    result = client.post("/api/v1/dashboard/refresh").json()
+    assert container.account_service.preferred_account().identity_key == ready.account.identity_key
+    assert len(calls) == (2 if identity == "same" and mode == "fallback" else 1)
+    if identity == "same":
+        assert result["metrics"] == before.json()["metrics"]
+        assert result["summary"]["last_success_at"] == before.json()["summary"]["last_success_at"]
+        return
+    assert result["metrics"] == result["providers"]["codex"]["groups"] == []
+    _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+
+
+@pytest.mark.parametrize("failure", ["429", "network", "immediate_retry"])
+@pytest.mark.parametrize("identity", ["changed", "removed", "expired", "same"])
+def test_oauth_visibility_during_coordinator_backoff_and_retry(app, monkeypatch, failure, identity):
+    import httpx
+    from app.services.usage_connectors import CodexOAuthConnector
+    from test_usage_connectors import _build_unsigned_jwt
+
+    container = app.state.container
+    sync = container.usage_sync_coordinator
+    manager = container.usage_connector_manager
+    path = container.settings.codex_auth_paths[0]
+    calls = []
+
+    def login(email="same.one@example.test", **extra):
+        token = _build_unsigned_jwt({"email": email, **extra})
+        path.write_text(json.dumps({"tokens": {"access_token": token}}))
+
+    def change_credentials():
+        if identity == "removed":
+            path.unlink()
+        elif identity == "expired":
+            login(exp=1)
+        else:
+            login("same.two@example.test" if identity == "changed" else "same.one@example.test")
+
+    def respond(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"weekly_remaining_pct": 72, "rate_limit_reset_credits": {"available_count": 0}})
+        if failure == "429":
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        if failure == "immediate_retry":
+            raise httpx.ReadTimeout("timeout")
+        raise httpx.ConnectError("offline")
+
+    def wait_for_retry(_delay):
+        change_credentials()
+        monkeypatch.setattr(manager, "network_available", lambda: False)
+        return True
+
+    login()
+    http_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: http_client(transport=httpx.MockTransport(respond), **kw))
+    monkeypatch.setattr(manager, "_connectors", [CodexOAuthConnector(
+        auth_paths=[path], usage_url="https://fixture.test/usage",
+    )])
+    monkeypatch.setattr(sync, "_wait_for_retry", wait_for_retry)
+    assert sync.refresh().metrics
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    assert before.json()["metrics"]
+    failed = client.post("/api/v1/dashboard/refresh").json()
+    assert sync.trigger_refresh()["status"] == "backoff"
+    if failure != "immediate_retry":
+        assert failed["metrics"] == before.json()["metrics"]
+        change_credentials()
+    else:
+        assert bool(failed["metrics"]) == (identity == "same")
+    if identity == "same":
+        assert client.post("/api/v1/dashboard/refresh").json()["metrics"] == before.json()["metrics"]
+    else:
+        _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+    assert calls == ["/usage", "/usage"]
+
+
+def test_cached_oauth_expires_without_rereading_tokens_or_contacting_upstream(app, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from app.services import usage_connectors
+    from test_usage_connectors import _build_unsigned_jwt
+
+    container = app.state.container
+    path = container.settings.codex_auth_paths[0]
+    expiry = int(time.time()) + 600
+    token = _build_unsigned_jwt({"email": "test@example.test", "exp": expiry})
+    path.write_text(json.dumps({"tokens": {"access_token": token}}))
+    connector = usage_connectors.CodexOAuthConnector(auth_paths=[path], http_get=lambda *_: {"weekly_remaining_pct": 72})
+    monkeypatch.setattr(container.usage_connector_manager, "_connectors", [connector])
+    assert container.usage_sync_coordinator.refresh().metrics
+    client = local_client(app)
+    monkeypatch.setattr(connector, "_read_auth_tokens", lambda: pytest.fail("unchanged credentials were reread"))
+    before = client.get("/api/v1/dashboard")
+    assert before.json()["metrics"] and "72%" in client.get("/dashboard").text
+    monkeypatch.setattr(usage_connectors, "time", SimpleNamespace(time=lambda: expiry + 1))
+    response = client.get("/api/v1/dashboard", headers={"If-None-Match": before.headers["etag"]})
+    assert response.status_code == 200 and response.json()["metrics"] == []
+    assert response.json()["summary"]["last_success_at"] is None
+    assert "72%" not in client.get("/dashboard").text
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_public_read_rechecks_oauth_when_sync_commits_during_local_check(app, monkeypatch, wait_release, restored):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from app.services.usage_connectors import CodexOAuthConnector
+    from test_usage_connectors import _build_unsigned_jwt
+
+    container = app.state.container
+    sync = container.usage_sync_coordinator
+    path = container.settings.codex_auth_paths[0]
+    login = json.dumps({"tokens": {"access_token": _build_unsigned_jwt({"email": "test@example.test"})}})
+    path.write_text(login)
+    fetching, finish_fetch = threading.Event(), threading.Event()
+    checked, finish_check = threading.Event(), threading.Event()
+    values = iter([72, 39])
+    checks = []
+    original = container.usage_service.matches_local_oauth
+
+    def get(*_args):
+        remaining = next(values)
+        if remaining == 39:
+            fetching.set()
+            wait_release(finish_fetch, timeout=5)
+        return {"weekly_remaining_pct": remaining}
+
+    def check(key):
+        valid = original(key)
+        checks.append(valid)
+        if len(checks) == 1:
+            checked.set()
+            wait_release(finish_check, timeout=5)
+        return valid
+
+    monkeypatch.setattr(container.usage_connector_manager, "_connectors", [
+        CodexOAuthConnector(auth_paths=[path], http_get=get),
+    ])
+    assert sync.refresh().metrics[0].remaining_pct == 72
+    monkeypatch.setattr(container.usage_service, "matches_local_oauth", check)
+    client = local_client(app)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            future = pool.submit(sync.refresh)
+            assert fetching.wait(2)
+            path.unlink()
+            response = pool.submit(client.get, "/api/v1/dashboard")
+            assert checked.wait(2) and checks == [False]
+            if restored:
+                path.write_text(login)
+            finish_fetch.set()
+            assert future.result(timeout=2).metrics[0].remaining_pct == 39
+        finally:
+            finish_fetch.set()
+            finish_check.set()
+        result = response.result(timeout=2).json()
+    if restored:
+        assert result["metrics"][0]["remaining_pct"] == 39
+    else:
+        assert result["metrics"] == result["providers"]["codex"]["groups"] == []
+        assert result["summary"]["last_success_at"] is None
+    assert checks == [False, restored]
+
+
+@pytest.mark.parametrize("with_history", [True, False])
+def test_cli_account_switch_hides_history_during_immediate_retry(app, monkeypatch, with_history):
+    from app.services.usage_connectors import CodexCliRpcConnector, LocalCodexConnector
+
+    container = app.state.container
+    sync = container.usage_sync_coordinator
+    account_id = _create_account_with_context(app)
+    if with_history:
+        sync.refresh(account_id)
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    emails = iter(["same.one@example.test", "same.two@example.test"])
+    retry_reads = []
+
+    def rpc(method, _params):
+        if retry_reads:
+            raise ConnectorNetworkError("offline")
+        if method == "account/read":
+            return {"account": {"email": next(emails)}}
+        return {"weekly_remaining_pct": 32}
+
+    def retry(_delay):
+        retry_reads.append(client.get("/api/v1/dashboard").json()["metrics"])
+        return True
+
+    monkeypatch.setattr(container.usage_connector_manager, "_connectors", [
+        CodexCliRpcConnector(rpc_client=rpc), LocalCodexConnector(container.settings.runtime_local_connector_dir),
+    ])
+    monkeypatch.setattr(sync, "_wait_for_retry", retry)
+    assert client.post("/api/v1/dashboard/refresh").json()["metrics"] == []
+    assert retry_reads == [[]]
+    if with_history:
+        _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+    else:
+        assert container.account_service.preferred_account().status == AccountStatus.PENDING
+        assert not container.latest_dashboard_store.snapshot_path.exists()
+
+
+class _VerifiedCodexWebSession:
+    def fetch_usage(self, _account):
+        return {"category": "success", "identity": {"key": "a" * 64, "masked": "test****@example.test"},
+                "usage": {"weekly_remaining_pct": 39}}
+
+
+@pytest.mark.parametrize("finish", ["verified", "timeout"])
+def test_identity_is_revoked_before_blocked_fallback_and_survives_timeout(app, monkeypatch, wait_release, finish):
+    import threading
+    from app.services.source_errors import SessionExpiredError
+    from app.services.usage_connectors import WebSessionConnector
+
+    container = app.state.container
+    sync = container.usage_sync_coordinator
+    sync.refresh(_create_account_with_context(app))
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    assert before.json()["metrics"]
+    entered, release = threading.Event(), threading.Event()
+
+    class Expired:
+        name = "codex_oauth"
+
+        def fetch_usage(self, _account):
+            raise SessionExpiredError("expired")
+
+    class Web(_VerifiedCodexWebSession):
+        def fetch_usage(self, _account):
+            entered.set()
+            wait_release(release, timeout=5)
+            return super().fetch_usage(_account)
+
+    manager = container.usage_connector_manager
+    monkeypatch.setattr(manager, "_connectors", [Expired(), WebSessionConnector(Web())])
+    monkeypatch.setattr(sync, "MANUAL_COOLDOWN_SECONDS", 0)
+    assert sync.trigger_refresh()["status"] == "started"
+    job = sync._job
+    try:
+        assert entered.wait(2)
+        during = client.get("/api/v1/dashboard").json()
+        assert during["providers"]["codex"]["syncing"] and not during["metrics"]
+        assert not client.post("/api/v1/dashboard/refresh?async_mode=1").json()["metrics"]
+        assert "86%" not in client.get("/dashboard").text
+        if finish == "timeout":
+            sync._expire(job)
+            _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+    finally:
+        release.set()
+        assert job.drained.wait(2)
+    public = client.get("/api/v1/dashboard").json()
+    if finish == "timeout":
+        assert not public["metrics"] and public["summary"]["last_success_at"] is None
+    else:
+        assert public["metrics"][0]["remaining_pct"] == 39
+
+
+@pytest.mark.parametrize("superseded,limited", [(False, False), (True, False), (True, True)])
+def test_late_failure_only_affects_the_matching_attempt(app, monkeypatch, wait_release, superseded, limited):
+    import threading
+    from app.services.source_errors import SessionExpiredError
+    from app.services.usage_connectors import ConnectorRateLimitedError, WebSessionConnector
+
+    container = app.state.container
+    sync = container.usage_sync_coordinator
+    sync.refresh(_create_account_with_context(app))
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    entered, release = threading.Event(), threading.Event()
+
+    class LateFailure:
+        name = "codex_cli_rpc"
+
+        def fetch_usage(self, _account):
+            entered.set()
+            wait_release(release, timeout=5)
+            if limited:
+                raise ConnectorRateLimitedError("old cooldown", 120)
+            raise SessionExpiredError("expired")
+
+    manager = container.usage_connector_manager
+    monkeypatch.setattr(manager, "_connectors", [LateFailure()])
+    monkeypatch.setattr(sync, "MANUAL_COOLDOWN_SECONDS", 0)
+    assert sync.trigger_refresh()["status"] == "started"
+    job = sync._job
+    try:
+        assert entered.wait(2)
+        sync._expire(job)
+        assert client.get("/api/v1/dashboard").json()["metrics"] == before.json()["metrics"]
+        if superseded:
+            sync.resume()
+            monkeypatch.setattr(manager, "_connectors", [WebSessionConnector(_VerifiedCodexWebSession())])
+            assert sync.refresh().metrics[0].remaining_pct == 39
+            assert manager.last_connector_errors == []
+    finally:
+        release.set()
+        assert job.drained.wait(2)
+    if superseded:
+        assert client.get("/api/v1/dashboard").json()["metrics"][0]["remaining_pct"] == 39
+        assert manager.last_connector_errors == []
+        assert manager._rate_limited_account is None and manager._rate_limited_until == 0
+    else:
+        _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+
+
+@pytest.mark.parametrize("status", [
+    "expired", "invalid", "pending", "active", "restored", "missing", "corrupt", "save_failed",
+])
+def test_ineligible_local_snapshot_yields_to_verified_web_session(app, monkeypatch, status):
+    from app.services.usage_connectors import LocalCodexConnector, WebSessionConnector
+    from app.services.usage_sync_coordinator import UsageSyncCoordinator
+
+    container = app.state.container
+    account_id = _create_account_with_context(app)
+    if status in {"restored", "missing", "corrupt", "save_failed"}:
+        store = container.latest_dashboard_store
+        if status == "save_failed":
+            def fail_save(*_args, **_kwargs):
+                raise OSError("fixture disk failure")
+
+            monkeypatch.setattr(store, "save", fail_save)
+        assert container.usage_sync_coordinator.refresh(account_id).metrics
+        assert container.account_service.preferred_account().last_validated_at is not None
+        if status == "missing":
+            store.snapshot_path.unlink()
+        elif status == "corrupt":
+            store.snapshot_path.write_text("{")
+        elif status == "save_failed":
+            assert not store.snapshot_path.exists()
+        restored = UsageSyncCoordinator(container.usage_service, store)
+        assert bool(restored.get_dashboard().metrics) == (status == "restored")
+        monkeypatch.setattr(container, "usage_sync_coordinator", restored)
+    else:
+        container.account_service.update_account_status(account_id, status, update_validation_time=status == "pending")
+
+    monkeypatch.setattr(container.usage_connector_manager, "_connectors", [
+        LocalCodexConnector(container.settings.runtime_local_connector_dir),
+        WebSessionConnector(_VerifiedCodexWebSession()),
+    ])
+    result = local_client(app).post("/api/v1/dashboard/refresh").json()
+    assert result["summary"]["connector_name"] == "wkwebview"
+    assert result["metrics"][0]["remaining_pct"] == 39
+    assert container.account_service.preferred_account().identity_key == "a" * 64
+
+
+def test_restored_empty_metrics_never_expose_or_revalidate_old_resets(app, monkeypatch):
+    from app.services.usage_sync_coordinator import UsageSyncCoordinator
+
+    container = app.state.container
+    container.usage_sync_coordinator.refresh(_create_account_with_context(app))
+    client = local_client(app)
+    before = client.get("/api/v1/dashboard")
+    path = container.latest_dashboard_store.snapshot_path
+    raw = json.loads(path.read_text())
+    raw.update(metrics=[], reset_credits={"available_count": 1, "expires_at": ["2031-01-01T00:00:00Z"]})
+    path.write_text(json.dumps(raw))
+    restored = UsageSyncCoordinator(container.usage_service, container.latest_dashboard_store)
+    monkeypatch.setattr(container, "usage_sync_coordinator", restored)
+    assert restored.get_dashboard().reset_credits.available_count == 1
+    _assert_codex_history_hidden(app, monkeypatch, before.headers["etag"])
+
+
+def test_public_dashboard_filters_conflicting_codex_provider_without_affecting_antigravity(app, monkeypatch, agy_stub):
+    from app.models.usage_snapshot import PageState
+    from app.routes.api_routes import _public_dashboard
+
+    container = app.state.container
+    container.usage_sync_coordinator.refresh(_create_account_with_context(app))
+    agy = container.antigravity_sync_coordinator
+    monkeypatch.setattr(agy, "_connector", agy_stub)
+    agy.update_preferences(enabled=True)
+    agy.refresh()
+    payload = container.get_aggregated_dashboard()
+    assert payload.metrics and payload.providers["codex"].groups
+    payload.providers["codex"].state = PageState.SOURCE_CHANGED
+    public = _public_dashboard(payload)
+    assert public["metrics"] == public["providers"]["codex"]["groups"] == []
+    assert public["summary"]["last_success_at"] is None
+    assert public["providers"]["antigravity"]["groups"][0]["metrics"][0]["remaining_pct"] == 45
+    assert payload.metrics and payload.providers["codex"].groups
 
 
 def test_public_dashboard_whitelists_every_level_even_with_future_fields(app):
@@ -1101,3 +1655,28 @@ def test_dashboard_swr_opt_in_both_sources_and_async_admission_whitelist(app, mo
                for item in payload["refresh_requests"].values())
     assert not any(p["syncing"] for p in payload["providers"].values())
     assert "private" not in json.dumps(payload)
+
+
+def test_dashboard_etag_returns_304_until_state_changes_and_runtime_is_no_store(app):
+    client = local_client(app)
+    first = client.get("/api/v1/dashboard")
+    assert first.status_code == 200
+    etag = first.headers.get("etag")
+    assert etag and etag.startswith('"')
+    assert first.headers.get("cache-control") == "private, no-cache"
+
+    for header in (etag, f"W/{etag}", f'"other", {etag}', "*"):
+        cached = client.get("/api/v1/dashboard", headers={"If-None-Match": header})
+        assert cached.status_code == 304
+        assert cached.content == b""
+        assert cached.headers.get("etag") == etag
+
+    runtime = client.get("/api/v1/runtime-status?viewer=panel")
+    assert runtime.status_code == 200
+    assert runtime.headers.get("cache-control") == "no-store"
+
+    # Mutating access state must invalidate the ETag and yield a fresh 200 payload.
+    app.state.container.usage_sync_coordinator.disconnect()
+    changed = client.get("/api/v1/dashboard", headers={"If-None-Match": etag})
+    assert changed.status_code == 200
+    assert changed.headers.get("etag") != etag

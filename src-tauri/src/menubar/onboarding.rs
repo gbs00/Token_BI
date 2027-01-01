@@ -40,7 +40,7 @@ pub(super) fn prepare(app: &tauri::AppHandle) -> Result<(), String> {
             .focused(false)
             .skip_taskbar(true)
             .always_on_top(true)
-            .background_color(tauri::webview::Color(43, 45, 43, 255))
+            .background_color(tauri::webview::Color(0, 0, 0, 0))
             .on_navigation(|url| {
                 url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
             })
@@ -66,8 +66,13 @@ pub(super) fn prepare(app: &tauri::AppHandle) -> Result<(), String> {
 pub(super) fn acknowledge(app: &tauri::AppHandle) -> Result<(), String> {
     // Once the user finds the real panel, the introductory window can be destroyed.
     if let Some(window) = app.get_webview_window("onboarding") {
-        complete(&marker(app)?)?;
+        let path = marker(app)?;
         window.destroy().map_err(|e| e.to_string())?;
+        std::thread::spawn(move || {
+            if let Err(error) = complete(&path) {
+                eprintln!("Token BI onboarding marker: {error}");
+            }
+        });
     }
     Ok(())
 }

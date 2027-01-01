@@ -30,7 +30,7 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v=20261217-swr" />
+    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v=20261227-perf" />
   </head>
   <body
     data-dashboard-account-id="{{ selected_account_id or '' }}"
@@ -48,7 +48,8 @@
     {% set waiting_for_codex = codex_syncing and dashboard.state not in ['reauth_required', 'source_changed'] %}
     {% set agy_provider = dashboard.providers.get('antigravity') if dashboard.providers else none %}
     {% set show_agy = agy_provider is not none and agy_provider.enabled and agy_provider.availability not in ['disabled', 'not_installed'] %}
-    {% set has_codex = dashboard.metrics|length > 0 %}
+    {% set has_codex = dashboard.account and dashboard.account.status == 'active' and dashboard.state in ['ready', 'stale', 'rate_limited'] and dashboard.metrics|length > 0 %}
+    {% set codex_updated_at = (dashboard.summary.last_success_at or dashboard.summary.updated_at) if has_codex else none %}
     {% set agy_verified = show_agy and agy_provider.availability == 'available' and not agy_provider.unverified_preview %}
     {% set has_agy_metrics = agy_verified and agy_provider.groups|length > 0 %}
     {% set agy_stale = has_agy_metrics and agy_provider.state == 'stale' %}
@@ -90,9 +91,9 @@
             <div
               class="meta-label last-sync-label"
               data-last-sync
-              {% if dashboard.summary.last_success_at or dashboard.summary.updated_at %}data-updated-at="{{ dashboard.summary.last_success_at or dashboard.summary.updated_at }}"{% endif %}
+              {% if codex_updated_at %}data-updated-at="{{ codex_updated_at }}"{% endif %}
             >
-              {{ '最近同步：刚刚' if dashboard.summary.last_success_at or dashboard.summary.updated_at else '等待首次同步' }}
+              {{ '最近同步：刚刚' if codex_updated_at else '等待首次同步' }}
             </div>
           </div>
 
@@ -125,7 +126,7 @@
                   <h2 class="provider-name">Codex</h2>
                   <span class="provider-tag" data-provider-tag="codex">{{ dashboard.account.masked_email if dashboard.account else ('同步中' if waiting_for_codex else '未连接') }}</span>
                 </div>
-                <span class="provider-badge{% if codex_syncing %} syncing{% endif %}" data-provider-badge="codex" {% if not codex_syncing and dashboard.state != 'stale' %}hidden{% endif %}>{{ '更新中…' if codex_syncing else '上次记录' }}</span>
+                <span class="provider-badge{% if codex_syncing %} syncing{% endif %}" data-provider-badge="codex" {% if not codex_syncing and not (has_codex and dashboard.state == 'stale') %}hidden{% endif %}>{{ '更新中…' if codex_syncing else '上次记录' }}</span>
               </div>
               <div class="quota-group-card" data-provider-body="codex">
                 {% if has_codex %}
@@ -227,7 +228,7 @@
     </div>
 
     <div class="toast" data-toast role="status" aria-live="polite"></div>
-    <script src="{{ url_for('static', path='js/refresh.js') }}?v=20261220-agy-cache"></script>
-    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261220-agy-cache"></script>
+    <script src="{{ url_for('static', path='js/refresh.js') }}?v=20261227-perf"></script>
+    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261227-perf"></script>
   </body>
 </html>

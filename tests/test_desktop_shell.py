@@ -234,17 +234,19 @@ def test_cold_tray_qr_request_survives_frontend_initialization(panel):
     assert panel.locator("#home").is_visible()
 
 
-@pytest.mark.parametrize("access_enabled", [True, False])
-def test_backend_outage_preserves_only_connected_account_snapshot(panel, access_enabled):
+@pytest.mark.parametrize("access_enabled,status", [
+    (True, "active"), (False, "active"), (True, "pending"), (True, "expired"), (True, "invalid"),
+])
+def test_backend_outage_preserves_only_connected_account_snapshot(panel, access_enabled, status):
     panel.clock.install()
     panel.add_init_script("window.payload.dashboard.account.account_id='acc_current';window.payload.account.account_id='acc_current'")
     panel.goto("http://tokenbi.test/index.html")
     panel.locator(".metric").wait_for()
-    panel.evaluate("""enabled => { window.payload={healthy:false,running:true,access_enabled:enabled,
-        account:{account_id:'acc_current',status:'active'},dashboard:null,health_error:'状态接口未响应'}; }""", access_enabled)
+    panel.evaluate("""([enabled, status]) => { window.payload={healthy:false,running:true,access_enabled:enabled,
+        account:{account_id:'acc_current',status},dashboard:null,health_error:'状态接口未响应'}; }""", [access_enabled, status])
     panel.clock.run_for(16000)
     assert "状态接口未响应" in panel.locator("#notice").inner_text()
-    assert panel.locator(".metric").count() == (1 if access_enabled else 0)
+    assert panel.locator(".metric").count() == (1 if access_enabled and status == "active" else 0)
 
 
 @pytest.mark.parametrize("running", [True, False])
@@ -752,3 +754,256 @@ def test_redetect_revocation_survives_immediate_disconnect(panel, availability):
     panel.locator("#settings-agy-redetect").click()
     panel.wait_for_function("window.failedRead")
     assert_agy_cleared(panel)
+
+
+@pytest.mark.parametrize("recovery", ["timer", "backend-state", "update-state", "panel-shown", "rapid-show", "missing-visible"])
+def test_visible_native_panel_recovers_from_one_failed_ipc(panel, recovery):
+    panel.clock.install()
+    panel.add_init_script("""
+      window.listeners = {};
+      window.__TAURI__.event = { listen: (name, cb) => { window.listeners[name] = cb; } };
+      const orig = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd, args) => {
+        const result = await orig(cmd, args);
+        if (cmd !== 'panel_state') return result;
+        if (window.failOnce) {
+          window.failOnce = false;
+          throw new Error('temporary IPC failure');
+        }
+        if (window.omitVisibility) delete result.visible;
+        return { ...result, native_events: true };
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    assert panel.locator("#metrics .metric-number").inner_text() == "99"
+    if recovery in ("panel-shown", "rapid-show"):
+        panel.evaluate("window.visible = false; listeners['backend-state']()")
+        panel.wait_for_function("calls.filter(c => c[0] === 'panel_state').length === 2")
+    if recovery == "rapid-show":
+        panel.evaluate("""Object.defineProperty(document, 'hidden', {get: () => !window.webVisible});
+                          document.dispatchEvent(new Event('visibilitychange'));""")
+    if recovery == "missing-visible":
+        panel.evaluate("window.omitVisibility = true")
+    panel.evaluate("""event => {
+        window.payload.dashboard.metrics[0].remaining_pct = 63;
+        window.failOnce = true;
+        window.visible = true;
+        listeners[event]();
+    }""", "panel-shown" if recovery in ("panel-shown", "rapid-show") else "backend-state")
+    panel.locator("#notice-text").filter(has_text="temporary IPC failure").wait_for()
+    if recovery == "rapid-show":
+        panel.evaluate("window.webVisible = true; document.dispatchEvent(new Event('visibilitychange'))")
+    before = panel.evaluate("calls.length")
+    if recovery not in ("backend-state", "update-state"):
+        panel.clock.run_for(1000)
+        assert panel.evaluate("calls.length") == before
+        panel.clock.run_for(1100)
+    else:
+        panel.evaluate("event => listeners[event]()", recovery)
+    assert panel.evaluate("calls.length") > before
+    assert panel.locator("#notice").is_hidden()
+    assert panel.locator("#metrics .metric-number").inner_text() == "63"
+    panel.evaluate("window.payload.dashboard.metrics[0].remaining_pct = 44")
+    panel.clock.run_for(15100)
+    assert panel.locator("#metrics .metric-number").inner_text() == "44"
+
+
+def test_native_panel_hidden_suspends_polling_until_shown_even_with_inflight_read(panel):
+    panel.clock.install()
+    panel.add_init_script("""
+      window.listeners = {};
+      window.__TAURI__.event = { listen: (name, cb) => { window.listeners[name] = cb; } };
+      const orig = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd, args = {}) => {
+        if (cmd === 'panel_state') {
+          const res = await orig(cmd, args);
+          return { ...res, native_events: true };
+        }
+        if (cmd === 'panel_action' && args.action === 'status_swr' && !window.slowDone) {
+          return new Promise(resolve => { window.finishSlow = () => { window.slowDone = true; resolve(window.payload); }; });
+        }
+        return orig(cmd, args);
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.evaluate("window.listeners['panel-hidden']()")
+    panel.evaluate("window.finishSlow && window.finishSlow()")
+    before = panel.evaluate("calls.length")
+    panel.clock.run_for(60000)
+    assert panel.evaluate("calls.length") == before
+    panel.evaluate("window.listeners['panel-shown']()")
+    assert panel.evaluate("calls.length") > before
+
+
+def test_antigravity_settings_failure_rolls_back_and_does_not_block_codex(panel):
+    panel.add_init_script("""
+      window.payload.provider_prefs = { antigravity: { enabled: true, refresh_mode: '10m' } };
+      window.payload.dashboard.providers = {
+        antigravity: {
+          provider_id: 'antigravity', label: 'Antigravity', enabled: true, availability: 'available',
+          state: 'ready', groups: [{ metrics: [{ metric_type: 'session', label: 'Gemini · 5h', remaining_pct: 90 }] }]
+        }
+      };
+      const orig = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd, args = {}) => {
+        if (args.action === 'antigravity_redetect') return new Promise(resolve => { window.finishRedetect = () => resolve({ ok: true }); });
+        if (args.action === 'antigravity_settings') return { ok: false, message: '保存失败测试' };
+        return orig(cmd, args);
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.locator("#settings-button").click()
+    # Failing settings save rolls toggle back to checked.
+    panel.locator("#agy-enabled-toggle").evaluate("el => { el.checked = false; el.dispatchEvent(new Event('change')); }")
+    assert "保存失败测试" in panel.locator("#feedback").inner_text()
+    assert panel.locator("#agy-enabled-toggle").is_checked()
+    # Slow Antigravity redetect does not disable Codex refresh or back navigation.
+    panel.locator("#settings-agy-redetect").click()
+    assert panel.locator("#settings-agy-redetect").is_disabled()
+    assert panel.locator('[data-action="refresh"]').is_enabled()
+    panel.evaluate("window.finishRedetect()")
+
+
+def test_keyboard_shortcuts_and_sanitized_copy_diagnostics(panel):
+    panel.add_init_script("""
+      window.copiedText = null;
+      window.payload.log_tail = 'SECRET_RAW_LOG /Users/private/path token=abcdef';
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async text => { window.copiedText = text; } },
+        configurable: true,
+      });
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.keyboard.press("Meta+,")
+    assert panel.locator("#settings").is_visible()
+    panel.locator('[data-action="diagnostics"]').click()
+    assert panel.locator("#diagnostics").is_visible()
+    panel.locator("#copy-diagnostics").click()
+    copied = panel.evaluate("window.copiedText")
+    assert copied and "本地服务" in copied
+    assert "SECRET_RAW_LOG" not in copied
+    assert "/Users/private" not in copied
+    assert "demo****@example.com" not in copied
+    # Esc from diagnostics returns to settings, then Esc returns to home.
+    panel.keyboard.press("Escape")
+    assert panel.locator("#settings").is_visible()
+    panel.keyboard.press("Escape")
+    assert panel.locator("#home").is_visible()
+
+
+@pytest.mark.parametrize("mode", ["logout", "disable"])
+def test_read_started_during_inflight_logout_or_disable_cannot_resurrect_quota(panel, mode):
+    panel.clock.install()
+    panel.add_init_script("""
+      const mode = %s;
+      const orig = window.__TAURI__.core.invoke;
+      window.payload.provider_prefs = { antigravity: { enabled: true, refresh_mode: '10m' } };
+      window.payload.dashboard.providers = {
+        antigravity: {
+          provider_id: 'antigravity', label: 'Antigravity', enabled: true, availability: 'available',
+          state: 'ready', groups: [{ metrics: [{ metric_type: 'session', label: 'Gemini · 5h', remaining_pct: 91 }] }]
+        }
+      };
+      const staleSnapshot = JSON.parse(JSON.stringify(window.payload));
+      window.__TAURI__.core.invoke = async (cmd, args = {}) => {
+        if (mode === 'logout' && args.action === 'logout') {
+          return new Promise(resolve => {
+            window.finishMutation = () => {
+              window.holdPostCommit = true;
+              window.payload = {
+                ...window.payload, access_enabled: false, account: null,
+                dashboard: { ...window.payload.dashboard, account: null, state: 'empty', metrics: [] }
+              };
+              resolve({ ok: true });
+            };
+          });
+        }
+        if (mode === 'disable' && args.action === 'antigravity_settings') {
+          return new Promise(resolve => {
+            window.finishMutation = () => {
+              window.holdPostCommit = true;
+              window.payload = {
+                ...window.payload,
+                provider_prefs: { antigravity: { enabled: false, refresh_mode: '10m' } },
+                dashboard: { ...window.payload.dashboard, providers: { antigravity: { enabled: false, availability: 'disabled', state: 'empty', groups: [] } } }
+              };
+              resolve({
+                ok: true,
+                provider_prefs: { antigravity: { enabled: false, refresh_mode: '10m' } },
+                provider: { enabled: false, availability: 'disabled' }
+              });
+            };
+          });
+        }
+        if (args.action === 'status') {
+          if (window.captureStaleRead) {
+            window.captureStaleRead = false;
+            return new Promise(resolve => { window.resolveStaleRead = () => resolve(staleSnapshot); });
+          }
+          if (window.holdPostCommit) {
+            return new Promise(() => {});
+          }
+        }
+        return orig(cmd, args);
+      };
+    """ % json.dumps(mode))
+    panel.goto("http://tokenbi.test/index.html")
+    assert panel.locator("#metrics .metric").count() == 1
+    assert panel.locator("#agy-metrics .metric").count() == 1
+    # 1. Start logout or Antigravity disable (in-flight).
+    if mode == "logout":
+        panel.locator('[data-action="logout"]').click()
+        panel.locator("#confirm-button").click()
+    else:
+        panel.locator("#settings-button").click()
+        panel.locator("#agy-enabled-toggle").evaluate("el => { el.checked = false; el.dispatchEvent(new Event('change')); }")
+    # 2. While mutation is in-flight, a status read starts and captures the pre-commit generation.
+    panel.evaluate("window.captureStaleRead = true;")
+    panel.clock.run_for(15100)
+    assert panel.evaluate("typeof window.resolveStaleRead === 'function'")
+    # 3. Mutation commits while any follow-up status read is held open (cannot mask resurrection).
+    panel.evaluate("window.finishMutation()")
+    if mode == "logout":
+        panel.locator("#login").wait_for(state="visible")
+        assert panel.locator("#metrics .metric").count() == 0
+    else:
+        panel.locator("#subhead [data-action='back']").click()
+        assert panel.locator("#antigravity-section").is_hidden()
+    # 4. Stale read resolves AFTER commit: revoked quota MUST NOT resurrect!
+    panel.evaluate("window.resolveStaleRead()")
+    if mode == "logout":
+        assert panel.locator("#metrics .metric").count() == 0
+    else:
+        assert panel.locator("#antigravity-section").is_hidden()
+        assert panel.locator("#agy-metrics .metric").count() == 0
+
+
+def test_rapid_hide_show_does_not_let_stale_invisible_panel_state_pause_polling(panel):
+    panel.clock.install()
+    panel.add_init_script("""
+      window.listeners = {};
+      window.__TAURI__.event = { listen: (name, cb) => { window.listeners[name] = cb; } };
+      const orig = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd, args = {}) => {
+        if (cmd === 'panel_state') {
+          if (window.holdStaleHidden) {
+            window.holdStaleHidden = false;
+            return new Promise(resolve => {
+              window.resolveStaleHidden = () => resolve({ phase: 'ready', visible: false, native_events: true });
+            });
+          }
+          const res = await orig(cmd, args);
+          return { ...res, native_events: true };
+        }
+        return orig(cmd, args);
+      };
+    """)
+    panel.goto("http://tokenbi.test/index.html")
+    panel.evaluate("window.holdStaleHidden = true; window.listeners['backend-state']();")
+    assert panel.evaluate("typeof window.resolveStaleHidden === 'function'")
+    # Rapid hide -> show occurs while stale panel_state(visible=false) is still in-flight.
+    panel.evaluate("window.listeners['panel-hidden'](); window.listeners['panel-shown']();")
+    panel.evaluate("window.resolveStaleHidden();")
+    before = panel.evaluate("calls.filter(c => c[0] === 'panel_state').length")
+    panel.clock.run_for(2100)
+    assert panel.evaluate("calls.filter(c => c[0] === 'panel_state').length") > before

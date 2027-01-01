@@ -108,8 +108,8 @@
         </div>
         <div class="qr-area"><img id="qr-image" alt="副屏看板连接二维码" hidden><p class="secondary" id="qr-status" role="status"></p></div>
         <p class="connection-note" id="connection-note">副屏与 Mac 需连接同一局域网。</p>
-        <div class="url-row"><span id="qr-url"></span><button class="icon-button" data-action="copy" title="复制链接" aria-label="复制链接"><img src="./assets/copy.svg" alt=""></button></div>
-        <button class="secondary-button" data-action="copy"><img src="./assets/copy.svg" alt="">复制链接</button>
+        <div class="url-row"><span id="qr-url"></span><button class="icon-button" data-action="copy" id="qr-copy-icon" title="复制链接 (⌘C)" aria-label="复制链接"><img src="./assets/copy.svg" alt=""></button></div>
+        <button class="secondary-button" data-action="copy" id="qr-copy-btn"><img src="./assets/copy.svg" alt=""><span>复制链接</span></button>
         <button class="primary" data-action="open_selected"><img src="./assets/external-link.svg" alt="">打开看板</button>
       </section>
 
@@ -168,14 +168,17 @@
           <dt>Codex 同步结果</dt><dd id="diag-state"></dd>
           <dt>Antigravity CLI</dt><dd id="diag-agy"></dd>
         </dl>
+        <div class="diag-actions">
+          <button class="secondary-button compact-btn" data-action="copy_diagnostics" id="copy-diagnostics"><img src="./assets/copy.svg" alt=""><span>复制诊断摘要</span></button>
+        </div>
         <h2>最近日志</h2><pre id="log"></pre>
       </section>
     </div>
-    <p id="feedback" class="feedback" role="status" hidden></p>
+    <p id="feedback" class="feedback" role="status" aria-live="polite" hidden></p>
     <footer>
-      <button data-action="refresh"><img src="./assets/refresh-cw.svg" alt=""><span id="refresh-label">刷新</span></button>
-      <button data-action="settings" id="settings-button" aria-label="设置"><span class="settings-icon"><img src="./assets/settings.svg" alt=""><span class="update-dot" id="update-dot" hidden></span></span>设置</button>
-      <button data-action="quit"><img src="./assets/power.svg" alt="">退出</button>
+      <button data-action="refresh" id="refresh-button" title="刷新额度 (⌘R)"><img id="refresh-icon" src="./assets/refresh-cw.svg" alt=""><span id="refresh-label">刷新</span></button>
+      <button data-action="settings" id="settings-button" title="设置 (⌘,)" aria-label="设置"><span class="settings-icon"><img src="./assets/settings.svg" alt=""><span class="update-dot" id="update-dot" hidden></span></span>设置</button>
+      <button data-action="quit" title="退出 Token BI"><img src="./assets/power.svg" alt="">退出</button>
     </footer>
     <dialog id="confirm-dialog" aria-labelledby="confirm-title"><h2 id="confirm-title"></h2><p id="confirm-copy"></p><div class="dialog-actions"><button data-action="cancel" class="secondary-button">取消</button><button id="confirm-button" class="primary">确认</button></div></dialog>
   </main>

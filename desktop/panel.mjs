@@ -13,19 +13,32 @@ const invoke = (command, args = {}) => native ? window.__TAURI__.core.invoke(com
 const request = (action, payload) => invoke('panel_action', payload === undefined ? { action } : { action, payload });
 
 let status = null, boot = { phase: 'starting', visible: true }, view = 'home', kind = 'lan';
-let busy = false, serial = 0, qrSerial = 0, qrURL = '', qrKey = '';
+let codexBusy = false, agyBusy = false, bootBusy = false;
+let serial = 0, codexGen = 0, agyGen = 0, bootGen = 0, visibilityGen = 0, qrSerial = 0, qrURL = '', qrKey = '', qrKind = '', lastQrRefresh = 0;
 const tracker = window.TokenBIRefresh.createTracker();
-let pollRunning = false, pendingPoll = false, nextRead = 0, toastTimer, pollTimer;
+let pollRunning = false, pendingPoll = false, nextRead = 0, toastTimer, pollTimer, copyTimer;
 let reading = false, pendingRead = false, pendingSwr = false, posting = false;
 let lastShow = -Infinity, fastSince = null;
-let metricsKey, agyKey, resetsKey;
+let nativeEvents = false, nativeHidden = false, pendingOpenQr = false;
+let metricsKey, agyKey, resetsKey, updateRenderKey;
 let sendingUpdate = false, updateNotice = '', updateNoticeTimer;
+let lastFocusTrigger = null;
 
-function feedback(message) {
+function isGlobalBusy() {
+  return bootBusy || boot.phase === 'exiting';
+}
+
+function feedback(message, durationMs = 4500) {
   clearTimeout(toastTimer);
   $('feedback').textContent = message;
   $('feedback').hidden = !message;
-  toastTimer = setTimeout(() => { $('feedback').hidden = true; }, 9000);
+  if (message) toastTimer = setTimeout(() => { $('feedback').hidden = true; }, durationMs);
+}
+
+function exactResetTitle(resetAt) {
+  const ts = Date.parse(resetAt);
+  if (!Number.isFinite(ts)) return '';
+  return `预计 ${new Date(ts).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 重置`;
 }
 
 function buildRow(metric, displayLabel) {
@@ -44,6 +57,8 @@ function buildRow(metric, displayLabel) {
   if (remaining) {
     reset.dataset.reset = metric.reset_at;
     reset.textContent = remaining;
+    const tip = exactResetTitle(metric.reset_at);
+    if (tip) reset.title = tip;
   }
 
   const bar = document.createElement('div');
@@ -110,7 +125,7 @@ function render() {
   const loginNeeded = ['reauth_required', 'source_changed'].includes(model.state);
   const waitingForCodex = model.codexSyncing && !hasMetrics && !loginNeeded
     && !['expired', 'invalid'].includes(model.account?.status);
-  const issue = boot.phase === 'error' ? boot.message : status?.healthy === false
+  const issue = boot.phase === 'error' ? boot.message : boot.phase === 'exiting' ? '' : status?.healthy === false
     ? status.health_error || '本地服务未运行，请重试。'
     : (failing ? model.message || '本次同步未成功，将自动重试。' : '');
   $('notice').hidden = !issue;
@@ -121,9 +136,11 @@ function render() {
   $('metrics').hidden = !hasMetrics;
   $('login').hidden = boot.phase !== 'ready' || waitingForCodex || (model.authenticated && !loginNeeded);
   $('codex-auth-btn').hidden = waitingForCodex && !model.authenticated;
-  $('empty-title').textContent = boot.phase === 'starting' ? '正在连接本地服务' : boot.phase === 'error' ? '本地服务暂不可用'
+  $('empty-title').textContent = boot.phase === 'exiting' ? '正在安全退出…'
+    : boot.phase === 'starting' ? '正在连接本地服务' : boot.phase === 'error' ? '本地服务暂不可用'
     : waitingForCodex || model.authenticated ? '等待额度数据' : '未检测到可用账号';
-  $('empty-copy').textContent = boot.phase !== 'ready' ? '' : waitingForCodex ? '等待同步 Codex 额度' : !model.authenticated
+  $('empty-copy').textContent = boot.phase === 'exiting' ? '正在关闭本地后台服务，请稍候。'
+    : boot.phase !== 'ready' ? '' : waitingForCodex ? '等待同步 Codex 额度' : !model.authenticated
     ? model.message || '登录后即可查看 Codex 使用额度' : '等待下一次同步';
 
   renderMetrics(model.metrics);
@@ -131,7 +148,7 @@ function render() {
   renderAntigravity(model);
   renderSettings(model);
 
-  $('diag-health').textContent = status?.healthy ? '运行中' : status?.health_error || boot.message || '等待就绪';
+  $('diag-health').textContent = boot.phase === 'exiting' ? '正在退出' : status?.healthy ? '运行中' : status?.health_error || boot.message || '等待就绪';
   $('diag-success').textContent = lastSuccess(model.summary);
   $('diag-state').textContent = model.message || ({ ready: '同步成功', empty: '等待数据', stale: '上次数据', reauth_required: '需要重新登录' }[model.state] || model.state);
   $('diag-agy').textContent = model.antigravity
@@ -140,8 +157,8 @@ function render() {
   $('log').textContent = status?.log_tail || '暂无日志';
   $('codex-auth-btn').textContent = model.authenticated ? '退出账号' : '登录账号';
 
-  updateButtons();
-  if (view === 'qr') void updateQR();
+  updateButtons(model);
+  if (view === 'qr') void updateQR(Date.now() - lastQrRefresh >= 15000);
 }
 
 function renderMetrics(metrics) {
@@ -215,11 +232,12 @@ function renderAntigravity(model) {
 function renderSettings(model) {
   const agy = model.antigravity;
   const prefs = model.antigravityPrefs;
+  const agyLocked = agyBusy || isGlobalBusy() || boot.phase !== 'ready';
   $('agy-enabled-toggle').checked = Boolean(prefs.enabled);
-  $('agy-enabled-toggle').disabled = busy || boot.phase !== 'ready';
+  $('agy-enabled-toggle').disabled = agyLocked;
   $('agy-refresh-mode').value = prefs.refresh_mode || '10m';
-  $('agy-refresh-mode').disabled = busy || boot.phase !== 'ready' || !prefs.enabled;
-  $('settings-agy-redetect').disabled = busy || boot.phase !== 'ready' || !prefs.enabled;
+  $('agy-refresh-mode').disabled = agyLocked || !prefs.enabled;
+  $('settings-agy-redetect').disabled = agyLocked || !prefs.enabled;
   $('agy-setting-status').textContent = agy
     ? availabilityLabel(agy.availability, agy.cli_version)
     : (prefs.enabled ? '等待本地服务' : '已关闭');
@@ -258,20 +276,25 @@ function renderResetCredits(model = viewModel(status)) {
   $('reset-credits-times').replaceChildren(...entries);
 }
 
-function updateButtons() {
-  const model = viewModel(status);
+function updateButtons(model = viewModel(status)) {
+  const globalBusy = isGlobalBusy();
+  const agyLocked = agyBusy || globalBusy || boot.phase !== 'ready';
   document.querySelectorAll('[data-action]').forEach(button => {
     const a = button.dataset.action;
     const needsBackend = ['refresh', 'login', 'logout', 'open_local', 'antigravity_redetect', 'antigravity_login'].includes(a);
-    let disabled = (busy && ['refresh', 'retry', 'login', 'logout', 'antigravity_redetect', 'antigravity_login'].includes(a))
-      || (needsBackend && boot.phase !== 'ready');
+    let disabled = globalBusy || (needsBackend && boot.phase !== 'ready');
+    if (['login', 'logout'].includes(a) && codexBusy) disabled = true;
+    if (['antigravity_redetect', 'antigravity_login'].includes(a) && agyBusy) disabled = true;
+    if (a === 'retry' && (codexBusy || bootBusy)) disabled = true;
     if (a === 'antigravity_redetect' && !model.antigravityPrefs.enabled) disabled = true;
     button.disabled = disabled;
-    if (['copy', 'open_selected'].includes(a)) button.disabled = !qrURL;
+    if (['copy', 'open_selected'].includes(a)) button.disabled = !qrURL || globalBusy;
   });
-  $('agy-enabled-toggle').disabled = busy || boot.phase !== 'ready';
-  $('agy-refresh-mode').disabled = busy || boot.phase !== 'ready' || !model.antigravityPrefs.enabled;
-  $('refresh-label').textContent = busy ? '处理中' : '刷新';
+  $('agy-enabled-toggle').disabled = agyLocked;
+  $('agy-refresh-mode').disabled = agyLocked || !model.antigravityPrefs.enabled;
+  const spinning = posting || model.codexSyncing || model.antigravitySyncing;
+  $('refresh-label').textContent = codexBusy || bootBusy ? '处理中' : (posting ? '同步中' : '刷新');
+  $('refresh-icon')?.classList.toggle('is-spinning', Boolean(spinning));
 }
 
 function clearUpdateNotice() {
@@ -281,13 +304,29 @@ function clearUpdateNotice() {
 
 function renderUpdate() {
   const update = boot.update || {}, model = updateModel(update);
+  const inSettings = view === 'settings';
+  const key = JSON.stringify([
+    inSettings, model.phase, model.icon, model.actionIcon, model.tone, model.title,
+    model.description, model.label, model.action, model.disabled, model.checking,
+    model.recheck, model.ready, model.progress, model.pending, model.percent,
+    model.revision, model.approval, update.current_version || '', update.version || '',
+    update.notes || '', update.received || 0, update.checked_at || 0, sendingUpdate, updateNotice,
+  ]);
+  if (key === updateRenderKey) return;
+  updateRenderKey = key;
+
   $('update-dot').hidden = !model.pending;
   $('settings-button').setAttribute('aria-label', model.pending ? '设置，有新版本待更新' : '设置');
+  if (!inSettings) return;
+
   $('current-version').textContent = update.current_version || '';
   $('update-title').textContent = model.title;
   $('update-description').textContent = model.phase === 'latest' && update.checked_at
     ? `上次检查：${new Date(update.checked_at * 1000).toLocaleString('zh-CN')}` : model.description;
-  $('update-icon').src = `./assets/${model.icon}.svg`;
+  const iconSrc = `./assets/${model.icon}.svg`;
+  if ($('update-icon').getAttribute('src') !== iconSrc) $('update-icon').src = iconSrc;
+  const iconSpin = model.phase === 'checking' || model.phase === 'installing';
+  $('update-icon').classList.toggle('is-spinning', iconSpin);
   $('update-symbol').dataset.tone = model.tone;
   $('update-action').disabled = model.disabled || sendingUpdate;
   $('update-recheck').hidden = !model.recheck;
@@ -296,7 +335,10 @@ function renderUpdate() {
   $('update-notice').textContent = updateNotice;
   $('update-notice').hidden = !updateNotice;
   $('update-action').querySelector('span').textContent = model.label;
-  $('update-action').querySelector('img').src = `./assets/${model.actionIcon}.svg`;
+  const actionImg = $('update-action').querySelector('img');
+  const actionSrc = `./assets/${model.actionIcon}.svg`;
+  if (actionImg.getAttribute('src') !== actionSrc) actionImg.src = actionSrc;
+  actionImg.classList.toggle('is-spinning', iconSpin || sendingUpdate);
   $('release-notes').hidden = !model.pending;
   $('release-version').textContent = `${update.version || ''} 更新内容`;
   $('notes-copy').textContent = update.notes || '此版本未提供更新说明。';
@@ -309,43 +351,75 @@ function renderUpdate() {
 }
 
 function navigate(next) {
+  const prev = view;
+  if (prev === 'home' && next !== 'home') lastFocusTrigger = document.activeElement;
   view = next;
   for (const id of ['home', 'qr', 'settings', 'diagnostics']) $(id).hidden = id !== view;
   $('subhead').hidden = view === 'home';
   $('view-title').textContent = { qr: '连接副屏', settings: '设置', diagnostics: '诊断信息' }[view] || '';
   document.querySelector('.scroll-body').scrollTop = 0;
-  if (view === 'qr') void updateQR();
+  if (view === 'qr') {
+    qrKey = '';
+    void updateQR(true);
+  }
   if (view === 'settings') {
     clearUpdateNotice();
+    updateRenderKey = undefined;
     renderUpdate();
     void checkUpdateIfStale();
   }
-  if (boot.phase === 'ready') void readStatus();
+  if (view === 'diagnostics' && boot.phase === 'ready') void readStatus();
+  if (view === 'home' && prev !== 'home' && lastFocusTrigger && typeof lastFocusTrigger.focus === 'function') {
+    try { lastFocusTrigger.focus({ preventScroll: true }); } catch { /* ignore */ }
+    lastFocusTrigger = null;
+  } else if (view !== 'home') {
+    const backBtn = $('subhead').querySelector('[data-action="back"]');
+    if (backBtn) try { backBtn.focus({ preventScroll: true }); } catch { /* ignore */ }
+  }
 }
 
 async function updateQR(force = false) {
-  const target = status?.urls?.[kind] || '';
-  const key = `${kind}:${target}:${status?.healthy}:${boot.phase}`;
+  const knownUrl = status?.urls?.[kind] || '';
+  const key = `${kind}:${knownUrl}:${status?.healthy}:${boot.phase}`;
   if (key === qrKey && !force) return;
-  qrKey = key; qrURL = ''; const sequence = ++qrSerial;
-  $('qr-image').hidden = true; $('qr-url').textContent = target || '暂无可用地址';
-  $('qr-status').textContent = !target || !status?.healthy ? '等待本地网络就绪' : '正在生成二维码';
+  const keepVisible = force && qrKind === kind && Boolean(qrURL) && !$('qr-image').hidden && boot.phase === 'ready' && status?.healthy !== false;
+  qrKey = key; qrKind = kind; const sequence = ++qrSerial;
+  if (!keepVisible) {
+    qrURL = '';
+    $('qr-image').hidden = true; $('qr-url').textContent = knownUrl || '正在获取连接地址…';
+    $('qr-status').textContent = boot.phase !== 'ready' || status?.healthy === false ? '等待本地网络就绪' : '正在生成二维码';
+  }
   $('connection-note').textContent = kind === 'fixed' ? '固定入口依赖局域网名称解析，无法连接时请切换局域网。' : '副屏与 Mac 需连接同一局域网。';
   document.querySelectorAll('[data-kind]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.kind === kind)));
   updateButtons();
-  if (!target || !status?.healthy || boot.phase !== 'ready') return;
+  if (boot.phase !== 'ready' || status?.healthy === false) {
+    qrURL = '';
+    $('qr-image').hidden = true;
+    if (!knownUrl) $('qr-url').textContent = '暂无可用地址';
+    updateButtons();
+    return;
+  }
   try {
     const result = await request(`qr_${kind}`);
     if (sequence !== qrSerial) return;
     if (!result.ok || !result.url || !result.svg) throw new Error(result.message || '无法生成二维码');
+    lastQrRefresh = Date.now();
+    if (result.url === qrURL && !$('qr-image').hidden) { $('qr-status').textContent = ''; updateButtons(); return; }
     qrURL = result.url; $('qr-url').textContent = qrURL;
     $('qr-image').src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(result.svg)}`;
     $('qr-image').hidden = false; $('qr-status').textContent = '';
   } catch (error) {
     if (sequence !== qrSerial) return;
-    qrKey = ''; $('qr-status').textContent = String(error.message || error);
+    qrKey = ''; qrURL = '';
+    $('qr-image').hidden = true;
+    if (!knownUrl) $('qr-url').textContent = '暂无可用地址';
+    $('qr-status').textContent = String(error.message || error);
   }
   updateButtons();
+}
+
+function isHiddenNative() {
+  return nativeEvents && (nativeHidden || boot.visible === false || document.hidden);
 }
 
 function scheduleRead() {
@@ -359,19 +433,20 @@ function scheduleRead() {
 
 function schedulePoll() {
   clearTimeout(pollTimer);
+  if (isHiddenNative()) return;
   // Keep the local window/update heartbeat independent of quota reads.
-  const active = boot.visible && !document.hidden && boot.phase === 'ready' && !reading && !busy && !posting;
+  const active = boot.visible && !document.hidden && boot.phase === 'ready' && !reading && !isGlobalBusy() && !posting;
   const delay = active ? Math.min(2000, Math.max(0, nextRead - Date.now())) : 2000;
   pollTimer = setTimeout(poll, delay);
 }
 
 function settleRefresh() {
   const outcome = tracker.settle(status?.dashboard);
-  if (outcome) feedback(outcome.message);
+  if (outcome) feedback(outcome.message, outcome.danger ? 7000 : 3500);
 }
 
 async function readStatus(swr = false) {
-  if (reading || busy || posting || boot.phase !== 'ready' || !boot.visible || document.hidden) {
+  if (reading || isGlobalBusy() || posting || boot.phase !== 'ready' || !boot.visible || document.hidden || nativeHidden) {
     pendingRead = true;
     pendingSwr ||= swr;
     return;
@@ -380,10 +455,11 @@ async function readStatus(swr = false) {
   swr ||= pendingSwr;
   pendingSwr = pendingRead = false;
   const sequence = ++serial;
-  const details = ['qr', 'diagnostics'].includes(view);
+  const startBootGen = bootGen, startCodexGen = codexGen, startAgyGen = agyGen;
+  const details = view === 'diagnostics';
   try {
     const next = await request(swr ? 'status_swr' : details ? 'details' : 'status');
-    if (sequence !== serial) return;
+    if (sequence !== serial || startBootGen !== bootGen) return;
     if (swr && details) {
       next.urls ??= status?.urls;
       next.log_tail ??= status?.log_tail;
@@ -394,6 +470,7 @@ async function readStatus(swr = false) {
     }
     if (!next.healthy && status?.dashboard) {
       const keepCodex = next.access_enabled !== false
+        && next.account?.status === 'active'
         && next.account?.account_id
         && next.account.account_id === status.dashboard.account?.account_id;
       const prevAgy = status.dashboard.providers?.antigravity;
@@ -406,17 +483,48 @@ async function readStatus(swr = false) {
         };
       }
     }
+    if (startCodexGen !== codexGen && status) {
+      next.access_enabled = status.access_enabled;
+      next.account = status.account;
+      if (status.dashboard) {
+        next.dashboard = {
+          ...next.dashboard,
+          account: status.dashboard.account,
+          state: status.dashboard.state,
+          metrics: status.dashboard.metrics,
+          reset_credits: status.dashboard.reset_credits,
+          providers: {
+            ...next.dashboard?.providers,
+            ...(status.dashboard.providers?.codex ? { codex: status.dashboard.providers.codex } : {}),
+          },
+        };
+      }
+      pendingRead = true;
+    }
+    if (startAgyGen !== agyGen && status) {
+      next.provider_prefs = status.provider_prefs;
+      next.dashboard = {
+        ...next.dashboard,
+        providers: {
+          ...next.dashboard?.providers,
+          antigravity: status.dashboard?.providers?.antigravity ?? null,
+        },
+      };
+      pendingRead = true;
+    }
     status = next;
     render();
     if (next.healthy) settleRefresh();
   } catch (error) {
-    if (sequence !== serial) return;
+    if (sequence !== serial || startBootGen !== bootGen) return;
     status = { ...status, healthy: false, health_error: `无法连接本地服务：${String(error.message || error)}` };
     render();
   } finally {
     reading = false;
-    scheduleRead();
-    if (pendingRead) void readStatus();
+    if (!isHiddenNative()) {
+      scheduleRead();
+      if (pendingRead && !isGlobalBusy() && !posting) void readStatus();
+    }
   }
 }
 
@@ -424,10 +532,19 @@ async function poll() {
   if (pollRunning) { pendingPoll = true; return; }
   clearTimeout(pollTimer);
   pollRunning = true;
+  const startVisGen = visibilityGen;
   try {
     const wasVisible = boot.visible && boot.phase === 'ready';
     const previousUpdate = boot.update;
-    boot = await invoke('panel_state');
+    const nextBoot = await invoke('panel_state');
+    // Preserve one-shot open_qr intent even if visibility changed while panel_state was in-flight.
+    if (nextBoot?.open_qr) pendingOpenQr = true;
+    if (startVisGen !== visibilityGen) {
+      pendingPoll = true;
+      return;
+    }
+    boot = { ...nextBoot, visible: typeof nextBoot.visible === 'boolean' ? nextBoot.visible : boot.visible };
+    if (boot.native_events) nativeEvents = true;
     if (updateNotice && ((previousUpdate?.checking && !boot.update?.checking)
       || previousUpdate?.phase !== boot.update?.phase
       || previousUpdate?.revision !== boot.update?.revision
@@ -437,26 +554,36 @@ async function poll() {
     if (boot.phase !== 'ready') render();
     if (!boot.visible && $('confirm-dialog').open) $('confirm-dialog').close();
     if (!boot.visible || document.hidden) {
+      if (nativeEvents) nativeHidden = true;
       lastShow = -Infinity;
       fastSince = null;
       return;
+    }
+    nativeHidden = false;
+    if (pendingOpenQr) {
+      pendingOpenQr = false;
+      navigate('qr');
     }
     if (boot.phase === 'ready') {
       if (!wasVisible) pendingSwr = pendingRead = true;
       if (pendingSwr) lastShow = Date.now();
       if (pendingRead || (!reading && Date.now() >= nextRead)) void readStatus();
     }
-    if (boot.open_qr) navigate('qr');
     document.querySelectorAll('[data-reset]').forEach(el => {
       const text = resetRemaining(el.dataset.reset) || '';
       if (el.textContent !== text) el.textContent = text;
     });
     renderResetCredits();
-  } catch (error) { boot = { phase: 'error', message: String(error.message || error) }; render(); }
-  finally {
+  } catch (error) {
+    // An IPC failure says nothing about visibility. Keep the heartbeat and update state.
+    if (startVisGen === visibilityGen) {
+      boot = { ...boot, phase: 'error', message: String(error.message || error) };
+      render();
+    }
+  } finally {
     pollRunning = false;
-    if (pendingPoll) { pendingPoll = false; void poll(); }
-    else schedulePoll();
+    if (pendingPoll && !isHiddenNative()) { pendingPoll = false; void poll(); }
+    else { pendingPoll = false; schedulePoll(); }
   }
 }
 
@@ -466,30 +593,51 @@ async function checkUpdateIfStale() {
 }
 
 function shown() {
-  if (view === 'settings') void checkUpdateIfStale();
-  if (Date.now() - lastShow < 350) return;
+  nativeHidden = false;
+  boot.visible = true;
+  if (Date.now() - lastShow < 350) {
+    // The native show event can precede WebKit's visibilitychange.
+    schedulePoll();
+    return;
+  }
+  visibilityGen++;
   lastShow = Date.now();
+  if (view === 'settings') void checkUpdateIfStale();
+  if (view === 'qr') { qrKey = ''; void updateQR(true); }
   pendingRead = pendingSwr = true;
   void poll();
 }
 
+function hiddenNative() {
+  nativeEvents = true;
+  nativeHidden = true;
+  visibilityGen++;
+  clearTimeout(pollTimer);
+  lastShow = -Infinity;
+  fastSince = null;
+  if ($('confirm-dialog').open) $('confirm-dialog').close();
+}
+
 async function refresh() {
-  if (posting) { feedback('正在同步，请稍候'); return; }
+  if (posting || isGlobalBusy()) { feedback('正在同步，请稍候'); return; }
   posting = true;
   const sequence = ++serial;
-  feedback('正在更新额度…');
+  const startBootGen = bootGen, startCodexGen = codexGen, startAgyGen = agyGen;
+  updateButtons();
+  feedback('正在更新额度…', 9000);
   try {
     const result = await request('refresh');
-    if (sequence !== serial) return;
+    if (sequence !== serial || startBootGen !== bootGen) return;
     if (result.ok === false) {
       tracker.reset();
       throw new Error(result.message || '更新失败，已保留上次数据');
     }
     if (result.refresh_requests) {
-      feedback(tracker.begin(result.refresh_requests));
+      feedback(tracker.begin(result.refresh_requests), 6000);
       // The public refresh response intentionally omits previews. Re-read the local
       // panel immediately instead of briefly replacing history with an empty card.
-      if (result.dashboard && !status?.dashboard?.providers?.antigravity?.unverified_preview) {
+      if (result.dashboard && !status?.dashboard?.providers?.antigravity?.unverified_preview
+          && startCodexGen === codexGen && startAgyGen === agyGen) {
         status = { ...status, dashboard: result.dashboard, healthy: true };
         render();
         settleRefresh();
@@ -501,22 +649,37 @@ async function refresh() {
       feedback(window.TokenBIRefresh.legacyFeedback(result, viewModel(status).resetCredits).message);
     }
   } catch (error) {
-    if (sequence === serial) { feedback(String(error.message || error)); pendingRead = true; }
+    if (sequence === serial && startBootGen === bootGen) { feedback(String(error.message || error), 7000); pendingRead = true; }
   } finally {
     posting = false;
-    scheduleRead();
-    if (pendingRead) void readStatus();
+    updateButtons();
+    if (!isHiddenNative()) {
+      scheduleRead();
+      if (pendingRead) void readStatus();
+    }
   }
 }
 
 async function perform(action, payload) {
-  if (busy) return;
+  if (isGlobalBusy()) return;
   if (action === 'refresh') return refresh();
-  if (['logout', 'login'].includes(action)) tracker.reset();
-  busy = true; ++serial; updateButtons();
+  const isAgy = ['antigravity_settings', 'antigravity_redetect', 'antigravity_login'].includes(action);
+  const isCodex = ['login', 'logout'].includes(action);
+  const isBoot = action === 'retry_start';
+  if ((isAgy && agyBusy) || (isCodex && codexBusy) || (isBoot && bootBusy)) return;
+
+  if (isCodex) { tracker.reset(); codexBusy = true; ++codexGen; }
+  else if (isAgy) { agyBusy = true; ++agyGen; }
+  else { bootBusy = true; ++bootGen; ++serial; }
+
+  const prevPrefs = isAgy ? { ...viewModel(status).antigravityPrefs } : null;
+  updateButtons();
   try {
     const result = await request(action, payload);
     if (result.ok === false && action !== 'antigravity_redetect') throw new Error(result.message || '操作未成功');
+    // Bump generation again on commit so reads started while this mutation was in-flight cannot resurrect old state.
+    if (isCodex) ++codexGen;
+    else if (isAgy) ++agyGen;
     if (action === 'antigravity_settings') {
       const prefs = result.provider_prefs?.antigravity ?? { ...viewModel(status).antigravityPrefs, ...payload };
       const provider = prefs.enabled === false ? null : result.provider ?? null;
@@ -529,7 +692,13 @@ async function perform(action, payload) {
       render();
     }
     if (action === 'antigravity_login') {
-      discardPreview();
+      const prevAgy = status?.dashboard?.providers?.antigravity;
+      if (prevAgy) {
+        setAntigravity({
+          ...prevAgy, availability: 'logging_in', account_label: null,
+          groups: [], unverified_preview: false,
+        });
+      }
       render();
     }
     if (action === 'logout') {
@@ -556,16 +725,81 @@ async function perform(action, payload) {
     }
     if (action === 'retry_start') { boot.phase = 'starting'; render(); }
     else pendingRead = true;
-    if (action === 'login' || action === 'antigravity_login') feedback(result.message || '登录请求已提交');
-    if (action === 'antigravity_redetect') feedback(result.message || (result.ok ? '已检测到 Antigravity CLI' : '未检测到可用的 Antigravity CLI'));
-    if (action === 'antigravity_settings') feedback('Antigravity 设置已更新');
-  } catch (error) { feedback(String(error.message || error)); pendingRead = true; }
-  finally {
-    busy = false;
-    if (pendingRead) void readStatus();
+    if (action === 'login' || action === 'antigravity_login') feedback(result.message || '登录请求已提交', 4500);
+    if (action === 'antigravity_redetect') feedback(result.message || (result.ok ? '已检测到 Antigravity CLI' : '未检测到可用的 Antigravity CLI'), 4500);
+    if (action === 'antigravity_settings') feedback('Antigravity 设置已更新', 3000);
+  } catch (error) {
+    if (action === 'antigravity_settings' && prevPrefs) {
+      $('agy-enabled-toggle').checked = Boolean(prevPrefs.enabled);
+      $('agy-refresh-mode').value = prevPrefs.refresh_mode || '10m';
+    }
+    feedback(String(error.message || error), 7000);
+    pendingRead = true;
+  } finally {
+    if (isCodex) codexBusy = false;
+    else if (isAgy) agyBusy = false;
+    else bootBusy = false;
+    if (pendingRead && !isHiddenNative()) void readStatus();
     if (action === 'retry_start') void poll();
     updateButtons();
   }
+}
+
+async function copyText(text) {
+  if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+  await navigator.clipboard.writeText(text);
+}
+
+function setCopySuccessState() {
+  clearTimeout(copyTimer);
+  const btn = $('qr-copy-btn');
+  const iconBtn = $('qr-copy-icon');
+  if (btn) {
+    const img = btn.querySelector('img');
+    const span = btn.querySelector('span');
+    if (img) img.src = './assets/check.svg';
+    if (span) span.textContent = '已复制';
+  }
+  if (iconBtn) {
+    const img = iconBtn.querySelector('img');
+    if (img) img.src = './assets/check.svg';
+  }
+  copyTimer = setTimeout(() => {
+    if (btn) {
+      const img = btn.querySelector('img');
+      const span = btn.querySelector('span');
+      if (img) img.src = './assets/copy.svg';
+      if (span) span.textContent = '复制链接';
+    }
+    if (iconBtn) {
+      const img = iconBtn.querySelector('img');
+      if (img) img.src = './assets/copy.svg';
+    }
+  }, 1800);
+}
+
+function selectUrlText() {
+  try {
+    const range = document.createRange();
+    range.selectNodeContents($('qr-url'));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch { /* ignore */ }
+}
+
+function sanitizedDiagnosticsSummary() {
+  // Strict allowlist: never include raw logs, paths, hostname, PID, LAN IPs, emails, or unverified previews.
+  const model = viewModel(status);
+  const lines = [
+    `Token BI: ${boot.update?.current_version || 'unknown'}`,
+    `本地服务: ${status?.healthy ? '运行中' : '未就绪'}`,
+    `Codex 数据源: ${sources[model.summary.source_type] || '无'}`,
+    `Codex 状态: ${model.state || 'empty'}`,
+    `Codex 最近同步: ${lastSuccess(model.summary)}`,
+    `Antigravity: ${model.antigravity ? availabilityLabel(model.antigravity.availability, model.antigravity.cli_version) : '未启用'}`,
+  ];
+  return lines.join('\n');
 }
 
 function confirmAction(action) {
@@ -589,7 +823,26 @@ async function handleAction(action) {
   if (action === 'cancel') return $('confirm-dialog').close();
   if (action === 'quit') return confirmAction('quit');
   if (action === 'logout') return viewModel(status).authenticated ? confirmAction('logout') : perform('login');
-  if (action === 'copy') { await navigator.clipboard.writeText(qrURL); feedback('链接已复制'); return; }
+  if (action === 'copy') {
+    try {
+      await copyText(qrURL);
+      setCopySuccessState();
+      feedback('链接已复制', 2500);
+    } catch {
+      selectUrlText();
+      feedback('已选中链接，请按 ⌘C 复制', 4500);
+    }
+    return;
+  }
+  if (action === 'copy_diagnostics') {
+    try {
+      await copyText(sanitizedDiagnosticsSummary());
+      feedback('诊断摘要已复制（不含账号与路径）', 3000);
+    } catch {
+      feedback('复制失败，请手动查看诊断信息', 4500);
+    }
+    return;
+  }
   if (action === 'open_selected' || action === 'open_local') {
     const result = await request(action === 'open_selected' ? `open_${kind}` : action);
     if (result.ok === false) throw new Error(result.message || '无法打开看板');
@@ -650,18 +903,34 @@ $('update-action').addEventListener('click', () => {
   if (!model.disabled) void sendUpdate(model.action, model);
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !$('confirm-dialog').open) {
-    event.preventDefault(); if (view !== 'home') navigate('home'); else invoke('panel_hide').catch(error => feedback(String(error)));
+  if ($('confirm-dialog').open) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    if (view === 'diagnostics') navigate('settings');
+    else if (view !== 'home') navigate('home');
+    else invoke('panel_hide').catch(error => feedback(String(error)));
+    return;
   }
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r') { event.preventDefault(); void perform('refresh'); }
+  const mod = event.metaKey || event.ctrlKey;
+  if (mod && event.key.toLowerCase() === 'r') { event.preventDefault(); void perform('refresh'); return; }
+  if (mod && event.key === ',') { event.preventDefault(); navigate(view === 'settings' ? 'home' : 'settings'); return; }
+  if (mod && event.key.toLowerCase() === 'c' && view === 'qr' && qrURL && window.getSelection()?.isCollapsed) {
+    event.preventDefault();
+    void handleAction('copy');
+  }
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { lastShow = -Infinity; fastSince = null; }
+  if (document.hidden) { lastShow = -Infinity; fastSince = null; if (nativeEvents) clearTimeout(pollTimer); }
   else shown();
 });
 window.addEventListener('focus', shown);
+window.addEventListener('online', () => { if (view === 'qr') { qrKey = ''; void updateQR(true); } });
 if (native && window.__TAURI__.event?.listen) {
-  Promise.resolve(window.__TAURI__.event.listen('panel-shown', shown)).catch(() => { /* focus and visibility fallback */ });
+  const listen = (name, cb) => Promise.resolve(window.__TAURI__.event.listen(name, cb)).catch(() => {});
+  listen('panel-shown', shown);
+  listen('panel-hidden', hiddenNative);
+  listen('backend-state', () => { if (!isHiddenNative()) void poll(); });
+  listen('update-state', () => { if (!isHiddenNative()) void poll(); });
 }
 await poll();
 if (scenario === 'qr') navigate('qr');

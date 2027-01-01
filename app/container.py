@@ -68,6 +68,11 @@ class ServiceContainer:
             self.antigravity_connector, self.antigravity_snapshot_store, self.provider_prefs,
             network_available=self.web_session_service.network_available,
         )
+        self.web_session_service.on_event = self._on_web_event
+
+    def _on_web_event(self, event: str) -> None:
+        self.usage_sync_coordinator.web_event(event)
+        self.antigravity_sync_coordinator.web_event(event)
 
     def get_aggregated_dashboard(
         self, account_id: Optional[str] = None, viewer: Optional[str] = None, trigger_swr: bool = False,

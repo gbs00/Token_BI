@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -59,8 +61,9 @@ MAIN_SERVER_START_TIMEOUT_SECONDS = 30
 DASHBOARD_URL_CACHE_TTL_SECONDS = 5
 PID_FILE = RUNTIME_DIR / "token_bi.pid"
 RUNTIME_STATE_FILE = RUNTIME_DIR / "token_bi_runtime.json"
-LOCAL_HOSTNAME = _system_local_hostname()
+LOCAL_HOSTNAME = socket.gethostname().split(".")[0]
 _dashboard_url_cache: tuple[float, int, dict[str, str]] | None = None
+_runtime_port_cache: tuple[Path, tuple[int, ...], int] | None = None
 _server_log_thread: threading.Thread | None = None
 
 ACCOUNTS_FILE = APP_DATA_DIR / "config" / "accounts.json"
@@ -136,22 +139,39 @@ def _read_runtime_state() -> dict:
 
 
 def _write_runtime_state(port: int, pid: int | str | None) -> None:
+    global _runtime_port_cache
     write_private_json(RUNTIME_STATE_FILE, {"port": port, "pid": str(pid or "")})
+    _runtime_port_cache = None
     _invalidate_dashboard_url_cache()
 
 
 def _clear_runtime_state() -> None:
+    global _runtime_port_cache
     RUNTIME_STATE_FILE.unlink(missing_ok=True)
+    _runtime_port_cache = None
     _invalidate_dashboard_url_cache()
 
 
 def _current_main_port() -> int:
-    state = _read_runtime_state()
+    global _runtime_port_cache
+    path = RUNTIME_STATE_FILE
     try:
-        port = int(state.get("port") or DEFAULT_MAIN_PORT)
-    except (TypeError, ValueError, OverflowError):
-        port = DEFAULT_MAIN_PORT
-    return port if 1 <= port <= 65535 else DEFAULT_MAIN_PORT
+        st = path.stat()
+        sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        _runtime_port_cache = None
+        return DEFAULT_MAIN_PORT
+    cached = _runtime_port_cache
+    if cached is not None and cached[0] == path and cached[1] == sig:
+        return cached[2]
+    port = _read_runtime_state().get("port")
+    if isinstance(port, str) and len(port) <= 5 and port.isascii() and port.isdigit():
+        port = int(port)
+    if type(port) is not int or not 1 <= port <= 65535:
+        # A transient read error can leave the file signature unchanged.
+        return DEFAULT_MAIN_PORT
+    _runtime_port_cache = (path, sig, port)
+    return port
 
 
 def _cleanup_stale_runtime_state() -> None:
@@ -316,13 +336,25 @@ def _invalidate_dashboard_url_cache() -> None:
     _dashboard_url_cache = None
 
 
-def _dashboard_urls() -> dict[str, str]:
+def _refresh_local_hostname_bg() -> None:
+    global LOCAL_HOSTNAME
+    resolved = _system_local_hostname()
+    if resolved and resolved != LOCAL_HOSTNAME:
+        LOCAL_HOSTNAME = resolved
+        _invalidate_dashboard_url_cache()
+
+
+threading.Thread(target=_refresh_local_hostname_bg, name="token-bi-hostname", daemon=True).start()
+
+
+def _dashboard_urls(force_refresh: bool = False) -> dict[str, str]:
     global _dashboard_url_cache
 
     now = time.monotonic()
     port = _current_main_port()
-    if _dashboard_url_cache is not None:
-        cached_at, cached_port, cached_urls = _dashboard_url_cache
+    cached = _dashboard_url_cache
+    if not force_refresh and cached is not None:
+        cached_at, cached_port, cached_urls = cached
         if cached_port == port and now - cached_at < DASHBOARD_URL_CACHE_TTL_SECONDS:
             return dict(cached_urls)
 
@@ -336,6 +368,7 @@ def _dashboard_urls() -> dict[str, str]:
     return base
 
 
+@lru_cache(maxsize=16)
 def _qrcode_svg(url: str) -> str:
     try:
         import qrcode
@@ -470,7 +503,13 @@ def _main_api_url(path: str, port: int | None = None) -> str:
     return f"http://127.0.0.1:{port or _current_main_port()}{path}"
 
 
-def _main_api_request(method: str, path: str, payload: dict | None = None, timeout: int = 30) -> dict:
+def _main_api_request(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    timeout: int = 30,
+    port: int | None = None,
+) -> dict:
     body = None
     headers = {"Accept": "application/json"}
     if payload is not None:
@@ -478,7 +517,7 @@ def _main_api_request(method: str, path: str, payload: dict | None = None, timeo
         headers["Content-Type"] = "application/json"
 
     request = Request(
-        _main_api_url(path),
+        _main_api_url(path, port=port),
         data=body,
         headers=headers,
         method=method,
@@ -501,17 +540,24 @@ def _wait_for_main_server(
     timeout_seconds: int = MAIN_SERVER_START_TIMEOUT_SECONDS,
     port: int | None = None,
 ) -> bool:
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
-        running, _ = _main_server_running()
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    while time.monotonic() < deadline:
+        running, pid = _main_server_running()
         if running:
             try:
-                payload = _main_api_request("GET", "/api/v1/health", timeout=3)
-                if payload.get("ok") and payload.get("service") == MAIN_SERVICE_MARKER:
+                payload = _main_api_request("GET", "/api/v1/health", timeout=3, port=port)
+                if (
+                    payload.get("ok")
+                    and payload.get("service") == MAIN_SERVICE_MARKER
+                    and (not pid or str(payload.get("pid")) == pid)
+                ):
                     return True
             except RuntimeError:
                 pass
-        time.sleep(0.5)
+        elapsed = time.monotonic() - started
+        interval = 0.025 if elapsed < 1.0 else (0.05 if elapsed < 3.0 else 0.15)
+        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
     return False
 
 
@@ -760,6 +806,90 @@ def _status_payload(*, include_details: bool = True, viewer: Optional[str] = Non
     return payload
 
 
+def _tray_status_payload() -> dict:
+    """Minimal tray-only snapshot (never includes unverified history, logs, or URLs)."""
+    running, _ = _main_server_running()
+    runtime_status = {}
+    if running:
+        try:
+            runtime_status = _main_runtime_status()
+        except RuntimeError:
+            runtime_status = {}
+    healthy = running and runtime_status.get("service") == MAIN_SERVICE_MARKER
+    if not healthy:
+        return {"healthy": False, "access_enabled": False, "syncing": False, "dashboard": None}
+    dashboard = runtime_status.get("dashboard") or {}
+    providers = dashboard.get("providers") or {}
+    codex_p = providers.get("codex") or {}
+    agy_p = providers.get("antigravity") or {}
+    syncing = bool(codex_p.get("syncing") or agy_p.get("syncing"))
+    slim_agy = None
+    if agy_p and agy_p.get("enabled") is not False and agy_p.get("availability") == "available" and not agy_p.get("unverified_preview"):
+        gemini_groups = [
+            {
+                "group_id": "gemini",
+                "metrics": [
+                    {"metric_type": m.get("metric_type"), "remaining_pct": m.get("remaining_pct")}
+                    for m in (g.get("metrics") or [])
+                    if isinstance(m, dict)
+                ],
+            }
+            for g in (agy_p.get("groups") or [])
+            if isinstance(g, dict) and g.get("group_id") == "gemini"
+        ]
+        slim_agy = {
+            "enabled": True,
+            "availability": "available",
+            "state": agy_p.get("state"),
+            "unverified_preview": False,
+            "groups": gemini_groups,
+        }
+    account = dashboard.get("account")
+    visible_states = {"ready", "stale", "rate_limited"}
+    show_codex = (
+        runtime_status.get("access_enabled") is True
+        and isinstance(account, dict) and account.get("status") == "active"
+        and dashboard.get("state") in visible_states
+        and codex_p.get("state", dashboard["state"]) in visible_states
+        and codex_p.get("enabled", True) and codex_p.get("availability", "available") == "available"
+        and not codex_p.get("unverified_preview")
+    )
+    slim_metrics = [
+        {
+            "metric_type": m.get("metric_type"),
+            "remaining_pct": m.get("remaining_pct"),
+            "window_minutes": m.get("window_minutes"),
+            "window_seconds": m.get("window_seconds"),
+        }
+        for m in (dashboard.get("metrics") or [])
+        if isinstance(m, dict)
+    ] if show_codex else []
+    return {
+        "healthy": True,
+        "access_enabled": runtime_status.get("access_enabled", True),
+        "syncing": syncing,
+        "dashboard": {
+            "account": {"status": account.get("status")} if isinstance(account, dict) else None,
+            "state": dashboard.get("state"),
+            "metrics": slim_metrics,
+            "providers": {"antigravity": slim_agy} if slim_agy is not None else {},
+        },
+    }
+
+
+def _etag_matches(header_value: str | None, etag: str) -> bool:
+    if not header_value:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for raw in header_value.split(","):
+        token = raw.strip()
+        if token == "*":
+            return True
+        if token.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
 def _app_health_payload() -> dict:
     _cleanup_stale_runtime_state()
     running, pid = _main_server_running()
@@ -798,12 +928,33 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
                 swr=query.get("swr", [""])[0].lower() in {"1", "true", "yes"},
             ))
             return
+        if parsed.path == "/api/tray-status":
+            payload = _tray_status_payload()
+            content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            etag = f'"{hashlib.sha256(content).hexdigest()[:24]}"'
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(content)
+            return
         if parsed.path == "/api/app/health":
             self._send_json(_app_health_payload())
             return
         if parsed.path == "/api/pairing":
             kind = parse_qs(parsed.query).get("kind", ["lan"])[0]
-            target = _dashboard_urls().get(kind) if kind in {"lan", "fixed"} else None
+            # Always bypass URL cache read on pairing so concurrent requests cannot backfill a stale IP;
+            # SVG generation stays LRU-cached by exact URL.
+            urls = _dashboard_urls(force_refresh=True)
+            target = urls.get(kind) if kind in {"lan", "fixed"} else None
             if not target:
                 self._send_json({"ok": False, "message": "当前入口不可用，请检查 Mac 网络连接。"})
                 return
@@ -889,6 +1040,7 @@ class ControlPanelHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(content)
 

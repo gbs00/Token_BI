@@ -24,13 +24,39 @@ const PANEL_HEIGHT: f64 = 600.0;
 const MENUBAR_TEMPLATE: tauri::image::Image<'static> =
     tauri::include_image!("icons/menubar-template.png");
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitPhase {
+    Running,
+    Quitting,
+    ExitConfirmed,
+    QuitFailed,
+}
+
 struct DesktopState {
     child: SharedChild,
     shutdown: AtomicBool,
+    exit_phase: Mutex<ExitPhase>,
     open_qr: AtomicBool,
     bootstrap: Mutex<Value>,
     last_blur: Mutex<Option<Instant>>,
     client: reqwest::Client,
+}
+
+struct LaunchGuard<'a>(&'a updates::Updates);
+
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_launch();
+    }
+}
+
+fn emit_backend_state(app: &tauri::AppHandle) {
+    let _ = app.emit_to("main", "backend-state", ());
+}
+
+fn hide_panel_window(window: &WebviewWindow) {
+    let _ = window.hide();
+    let _ = window.emit_to("main", "panel-hidden", ());
 }
 
 fn local_http_client() -> reqwest::Client {
@@ -48,6 +74,7 @@ pub fn run() {
     let state = DesktopState {
         child: Arc::new(Mutex::new(None)),
         shutdown: AtomicBool::new(false),
+        exit_phase: Mutex::new(ExitPhase::Running),
         open_qr: AtomicBool::new(false),
         bootstrap: Mutex::new(json!({"phase": "idle"})),
         last_blur: Mutex::new(None),
@@ -100,14 +127,16 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         if let Some(window) = handle.get_webview_window("main") {
-                            let _ = window.hide();
+                            hide_panel_window(&window);
                         }
                     }
                     WindowEvent::Focused(false) => {
                         *state.last_blur.lock().unwrap() = Some(Instant::now());
                         if let Some(window) = handle.get_webview_window("main") {
-                            let _ = window.hide();
+                            hide_panel_window(&window);
                         }
+                        #[cfg(target_os = "macos")]
+                        quota_icon::wake(&handle);
                     }
                     _ => {}
                 }
@@ -121,7 +150,9 @@ pub fn run() {
             let tray = tray.icon(quota_icon::image(None)).icon_as_template(true);
             #[cfg(not(target_os = "macos"))]
             let tray = tray.icon(tauri::include_image!("icons/icon.png"));
-            let tray = tray.tooltip("Token BI").show_menu_on_left_click(false);
+            let tray = tray
+                .tooltip("Token BI · 暂无有效额度")
+                .show_menu_on_left_click(false);
             // macOS 27 consumes left clicks when NSStatusItem has a resident menu
             // (tray-icon #355). Keep it detached and present it on right press only.
             #[cfg(not(target_os = "macos"))]
@@ -145,7 +176,7 @@ pub fn run() {
                 } = event
                 {
                     if let Some(window) = tray.app_handle().get_webview_window("main") {
-                        let _ = window.hide();
+                        hide_panel_window(&window);
                         if let Err(error) = macos::popup_tray_menu(tray, &window, &menu) {
                             eprintln!("Token BI tray menu: {error}");
                         }
@@ -167,7 +198,7 @@ pub fn run() {
                             .unwrap()
                             .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
                         if window.is_visible().unwrap_or(false) {
-                            let _ = window.hide();
+                            hide_panel_window(&window);
                         } else if !just_hidden {
                             show_panel(app);
                         }
@@ -178,7 +209,8 @@ pub fn run() {
             if let Err(error) = onboarding::prepare(app.handle()) {
                 eprintln!("Token BI onboarding: {error}");
             }
-            launch_services(app.handle());
+            app.state::<updates::Updates>()
+                .retry_services(app.handle())?;
             updates::start_scheduler(app.handle());
             #[cfg(target_os = "macos")]
             quota_icon::start(app.handle());
@@ -190,28 +222,84 @@ pub fn run() {
             tauri::RunEvent::ExitRequested {
                 code: None, api, ..
             } => api.prevent_exit(),
-            tauri::RunEvent::ExitRequested { code, api, .. } => {
-                let updates = app.state::<updates::Updates>();
-                if !updates.begin_exit(code == Some(tauri::RESTART_EXIT_CODE)) {
-                    api.prevent_exit();
+            tauri::RunEvent::ExitRequested {
+                code: Some(exit_code),
+                api,
+                ..
+            } => {
+                // Tauri ignores prevent_exit() for RESTART_EXIT_CODE, and updates::install
+                // already stopped services before calling app.restart().
+                if exit_code == tauri::RESTART_EXIT_CODE {
+                    let updates = app.state::<updates::Updates>();
+                    if updates.begin_exit(true) {
+                        let state = app.state::<DesktopState>();
+                        let _ = stop_app_services_once(&state.child, &state.shutdown);
+                        *state.exit_phase.lock().unwrap() = ExitPhase::ExitConfirmed;
+                        updates.discard_package();
+                    }
                     return;
                 }
                 let state = app.state::<DesktopState>();
-                if let Err(error) = stop_app_services_once(&state.child, &state.shutdown) {
-                    api.prevent_exit();
-                    state.shutdown.store(false, Ordering::SeqCst);
-                    *state.bootstrap.lock().unwrap() = json!({"phase": "error", "message": error});
-                    updates.cancel_exit(app);
-                    show_panel(app);
-                } else {
-                    updates.discard_package();
+                match *state.exit_phase.lock().unwrap() {
+                    ExitPhase::ExitConfirmed => return,
+                    ExitPhase::Quitting => {
+                        api.prevent_exit();
+                        return;
+                    }
+                    ExitPhase::Running | ExitPhase::QuitFailed => {}
                 }
+                api.prevent_exit();
+                // Acquire Updates lock strictly outside exit_phase lock to prevent lock-order inversion.
+                let updates = app.state::<updates::Updates>();
+                if !updates.begin_exit(false) {
+                    return;
+                }
+                {
+                    let mut phase = state.exit_phase.lock().unwrap();
+                    if matches!(*phase, ExitPhase::Quitting | ExitPhase::ExitConfirmed) {
+                        return;
+                    }
+                    *phase = ExitPhase::Quitting;
+                    state.shutdown.store(true, Ordering::SeqCst);
+                }
+                *state.bootstrap.lock().unwrap() =
+                    json!({"phase": "exiting", "message": "正在安全退出…"});
+                emit_backend_state(app);
+                let handle = app.clone();
+                std::thread::Builder::new()
+                    .name("token-bi-exit".into())
+                    .spawn(move || {
+                        let state = handle.state::<DesktopState>();
+                        // Wait for any in-flight cold-start spawn to finish registering child.
+                        let updates = handle.state::<updates::Updates>();
+                        updates.wait_for_launch_idle();
+                        let stop_result = stop_app_services_once(&state.child, &state.shutdown);
+                        match stop_result {
+                            Ok(()) => {
+                                updates.discard_package();
+                                *state.exit_phase.lock().unwrap() = ExitPhase::ExitConfirmed;
+                                handle.exit(exit_code);
+                            }
+                            Err(error) => {
+                                state.shutdown.store(false, Ordering::SeqCst);
+                                *state.exit_phase.lock().unwrap() = ExitPhase::QuitFailed;
+                                *state.bootstrap.lock().unwrap() =
+                                    json!({"phase": "error", "message": error});
+                                updates.cancel_exit(&handle);
+                                emit_backend_state(&handle);
+                                show_panel(&handle);
+                            }
+                        }
+                    })
+                    .expect("spawn exit worker");
             }
             tauri::RunEvent::Exit => {
                 app.state::<updates::Updates>().discard_package();
                 let state = app.state::<DesktopState>();
-                if let Err(error) = stop_app_services_once(&state.child, &state.shutdown) {
-                    eprintln!("Token BI shutdown: {error}");
+                if *state.exit_phase.lock().unwrap() != ExitPhase::ExitConfirmed {
+                    if let Err(error) = stop_app_services_once(&state.child, &state.shutdown) {
+                        eprintln!("Token BI shutdown: {error}");
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -220,54 +308,61 @@ pub fn run() {
         });
 }
 
-fn launch_services(app: &tauri::AppHandle) {
-    let state = app.state::<DesktopState>();
-    let mut boot = state.bootstrap.lock().unwrap();
-    if boot["phase"] == "starting" || state.shutdown.load(Ordering::SeqCst) {
-        return;
-    }
-    *boot = json!({"phase": "starting"});
-    drop(boot);
+fn spawn_reserved_services(app: &tauri::AppHandle) {
+    emit_backend_state(app);
     #[cfg(target_os = "macos")]
     quota_icon::clear(app);
     let app = app.clone();
     std::thread::spawn(move || {
         let state = app.state::<DesktopState>();
-        let result = ensure_control_panel(&app, &state.child).and_then(|_| {
-            if state.shutdown.load(Ordering::SeqCst) {
-                return Err("App 正在退出".into());
-            }
-            let client = reqwest::blocking::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(80))
-                .build()
-                .map_err(|e| e.to_string())?;
-            let response: Value = client
-                .post(format!("{CONTROL_URL}api/start"))
-                .send()
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| r.json())
-                .map_err(|e| e.to_string())?;
-            if response["ok"] == true {
-                Ok(())
-            } else {
-                Err(response["message"]
-                    .as_str()
-                    .unwrap_or("本地服务未就绪")
-                    .to_owned())
-            }
-        });
+        let updates = app.state::<updates::Updates>();
+        let guard = LaunchGuard(&updates);
+        let result = if state.shutdown.load(Ordering::SeqCst) {
+            Err("App 正在退出".into())
+        } else {
+            ensure_control_panel(&app, &state.child).and_then(|_| {
+                if state.shutdown.load(Ordering::SeqCst) {
+                    return Err("App 正在退出".into());
+                }
+                let client = reqwest::blocking::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(Duration::from_secs(80))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let response: Value = client
+                    .post(format!("{CONTROL_URL}api/start"))
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                    .and_then(|r| r.json())
+                    .map_err(|e| e.to_string())?;
+                if response["ok"] == true {
+                    Ok(())
+                } else {
+                    Err(response["message"]
+                        .as_str()
+                        .unwrap_or("本地服务未就绪")
+                        .to_owned())
+                }
+            })
+        };
+        let mut bootstrap = state.bootstrap.lock().unwrap();
         if state.shutdown.load(Ordering::SeqCst) {
+            drop(bootstrap);
             if let Err(error) = stop_started_services(&state.child) {
                 eprintln!("Token BI shutdown: {error}");
             }
             return;
         }
-        *state.bootstrap.lock().unwrap() = match result {
+        *bootstrap = match result {
             Ok(()) => json!({"phase": "ready"}),
             Err(error) => json!({"phase": "error", "message": error}),
         };
+        drop(bootstrap);
+        drop(guard);
+        emit_backend_state(&app);
+        #[cfg(target_os = "macos")]
+        quota_icon::wake(&app);
     });
 }
 
@@ -359,8 +454,9 @@ fn panel_state(
 ) -> Result<Value, String> {
     trusted_window(&window)?;
     let mut result = state.bootstrap.lock().unwrap().clone();
-    let visible = window.is_visible().unwrap_or(false);
+    let visible = window.is_visible().map_err(|error| error.to_string())?;
     result["visible"] = json!(visible);
+    result["native_events"] = json!(true);
     // Keep tray requests until the bundled page is visible and ready to consume them.
     result["open_qr"] = json!(visible && state.open_qr.swap(false, Ordering::Relaxed));
     result["update"] = updates.snapshot();
@@ -396,6 +492,9 @@ async fn panel_action(
     state: tauri::State<'_, DesktopState>,
 ) -> Result<Value, String> {
     trusted_window(&window)?;
+    if *state.exit_phase.lock().unwrap() == ExitPhase::Quitting {
+        return Err("正在安全退出，请稍候。".into());
+    }
     if app.state::<updates::Updates>().installing() {
         return Err("正在安装更新，请稍候。".into());
     }
@@ -431,6 +530,26 @@ async fn panel_action(
             && response.as_ref().is_ok_and(|value| value["ok"] == true)
         {
             quota_icon::clear_codex(&app);
+            quota_icon::wake(&app);
+        }
+        if action == "antigravity_login" && response.as_ref().is_ok_and(|value| value["ok"] == true)
+        {
+            quota_icon::clear_antigravity(&app);
+            quota_icon::wake(&app);
+        }
+        if matches!(
+            action.as_str(),
+            "antigravity_settings" | "antigravity_redetect"
+        ) {
+            if let Ok(value) = response.as_ref() {
+                let provider = &value["provider"];
+                let revoked = provider.is_object()
+                    && (provider["enabled"] == false || provider["availability"] != "available");
+                if revoked {
+                    quota_icon::clear_antigravity(&app);
+                }
+                quota_icon::wake(&app);
+            }
         }
     }
     response
@@ -439,14 +558,22 @@ async fn panel_action(
 #[tauri::command]
 fn panel_hide(window: WebviewWindow) -> Result<(), String> {
     trusted_window(&window)?;
-    window.hide().map_err(|e| e.to_string())
+    hide_panel_window(&window);
+    Ok(())
 }
 
 #[tauri::command]
-fn panel_quit(window: WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+fn panel_quit(
+    window: WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<(), String> {
     trusted_window(&window)?;
-    if !app.state::<updates::Updates>().begin_exit(false) {
+    if app.state::<updates::Updates>().installing() {
         return Err("正在安装更新，请等待自动重启。".into());
+    }
+    if *state.exit_phase.lock().unwrap() == ExitPhase::Quitting {
+        return Ok(());
     }
     app.exit(0);
     Ok(())
