@@ -12,13 +12,76 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 MAX_BUNDLE_BYTES = 50_000_000
+
+
+class RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The default handler would fetch Location before a geturl() check could reject it.
+        raise HTTPError(req.full_url, code, "Unexpected bundle redirect", headers, fp)
+
+
+def bundle_opener():
+    return build_opener(ProxyHandler({}), RejectRedirects())
+
+
+_DASHBOARD_ASSETS = {
+    "/static/css/dashboard.css": ("link", (b".provider-grid", b".quota-slots")),
+    "/static/js/refresh.js": ("script", (b"TokenBIRefresh", b"formatStoredResets")),
+    "/static/js/dashboard.js": ("script", (b"visualViewport", b"normalizeCodexMetrics")),
+}
+
+
+class _DashboardAssets(HTMLParser):
+    def __init__(self, page_url: str):
+        super().__init__()
+        self.page_url = page_url
+        self.urls: dict[str, str] = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ("link", "script"):
+            return
+        attributes = dict(attrs)
+        raw = attributes.get("href" if tag == "link" else "src")
+        if not raw:
+            return
+        url = urljoin(self.page_url, raw)
+        path = urlsplit(url).path
+        if path not in _DASHBOARD_ASSETS:
+            return
+        assert tag == _DASHBOARD_ASSETS[path][0] and path not in self.urls, f"Unexpected asset: {path}"
+        assert url == urljoin(self.page_url, path + "?v=20270101-aplus"), f"Invalid asset URL: {path}"
+        if tag == "link":
+            assert "stylesheet" in (attributes.get("rel") or "").lower().split()
+        else:
+            assert "async" not in attributes and "defer" not in attributes
+            assert (attributes.get("type") or "").lower() in ("", "text/javascript", "application/javascript")
+        self.urls[path] = url
+
+
+def verify_dashboard_assets(html: str, page_url: str, opener) -> None:
+    origin = urlsplit(page_url)
+    assert origin.scheme == "http" and origin.hostname == "127.0.0.1" and origin.port and not origin.username
+    parser = _DashboardAssets(page_url)
+    parser.feed(html)
+    parser.close()
+    assert list(parser.urls) == list(_DASHBOARD_ASSETS), "Missing or out-of-order dashboard assets"
+    for path, url in parser.urls.items():
+        tag, markers = _DASHBOARD_ASSETS[path]
+        with opener.open(url, timeout=5) as response:
+            assert response.status == 200 and response.geturl() == url
+            mime = response.headers["content-type"].split(";", 1)[0].strip().lower()
+            assert mime in (("text/css",) if tag == "link" else ("application/javascript", "text/javascript"))
+            body = response.read()
+            assert all(marker in body for marker in markers), f"Unexpected contents: {path}"
 
 
 def verify_resources(bundle: Path) -> dict[str, int]:
@@ -131,7 +194,7 @@ def verify(bundle: Path) -> None:
     control_port, main_port = free_port(), free_port()
     while control_port == main_port:
         main_port = free_port()
-    opener = build_opener(ProxyHandler({}))
+    opener = bundle_opener()
 
     def request(port: int, path: str, method: str = "GET", *, headers: dict | None = None) -> dict:
         with opener.open(Request(f"http://127.0.0.1:{port}{path}", method=method, headers=headers or {}), timeout=40) as response:
@@ -186,14 +249,9 @@ def verify(bundle: Path) -> None:
                 assert not {"urls", "log_tail"} & lightweight.keys()
                 main_port = status["port"]
                 assert request(main_port, "/api/v1/health")["version"] == expected
-                with opener.open(f"http://127.0.0.1:{main_port}/dashboard", timeout=5) as response:
-                    assert "20261227-perf" in response.read().decode()
-                with opener.open(f"http://127.0.0.1:{main_port}/static/css/dashboard.css", timeout=5) as response:
-                    assert b".provider-grid" in response.read()
-                with opener.open(f"http://127.0.0.1:{main_port}/static/js/dashboard.js", timeout=5) as response:
-                    assert b"visualViewport" in response.read()
-                with opener.open(f"http://127.0.0.1:{main_port}/static/js/refresh.js", timeout=5) as response:
-                    assert b"TokenBIRefresh" in response.read()
+                dashboard_url = f"http://127.0.0.1:{main_port}/dashboard"
+                with opener.open(dashboard_url, timeout=5) as response:
+                    verify_dashboard_assets(response.read().decode(), dashboard_url, opener)
                 with opener.open(f"http://127.0.0.1:{main_port}/static/img/provider-antigravity.png", timeout=5) as response:
                     assert response.read().startswith(b"\x89PNG")
                 pairing = request(control_port, "/api/pairing?kind=fixed")

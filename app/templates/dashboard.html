@@ -30,205 +30,298 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v=20261227-perf" />
+    {% set asset_version = "20270101-aplus" %}
+    <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v={{ asset_version }}" />
   </head>
-  <body
-    data-dashboard-account-id="{{ selected_account_id or '' }}"
-    data-agy-icon-url="{{ url_for('static', path='img/provider-antigravity.png') }}"
-  >
-    {% set source_labels = {
-      'oauth': 'OAuth',
-      'cli_rpc': 'CLI RPC',
-      'cli': 'CLI',
-      'web_session': 'Web Session',
-      'dom_fallback': 'Web 页面兼容',
-      'local_snapshot': '本地测试数据'
-    } %}
-    {% set codex_syncing = dashboard.providers and dashboard.providers.get('codex') and dashboard.providers.codex.syncing %}
-    {% set waiting_for_codex = codex_syncing and dashboard.state not in ['reauth_required', 'source_changed'] %}
-    {% set agy_provider = dashboard.providers.get('antigravity') if dashboard.providers else none %}
-    {% set show_agy = agy_provider is not none and agy_provider.enabled and agy_provider.availability not in ['disabled', 'not_installed'] %}
-    {% set has_codex = dashboard.account and dashboard.account.status == 'active' and dashboard.state in ['ready', 'stale', 'rate_limited'] and dashboard.metrics|length > 0 %}
-    {% set codex_updated_at = (dashboard.summary.last_success_at or dashboard.summary.updated_at) if has_codex else none %}
-    {% set agy_verified = show_agy and agy_provider.availability == 'available' and not agy_provider.unverified_preview %}
-    {% set has_agy_metrics = agy_verified and agy_provider.groups|length > 0 %}
-    {% set agy_stale = has_agy_metrics and agy_provider.state == 'stale' %}
-    {% set visible_provider_count = (1 if (has_codex or not show_agy) else 0) + (1 if show_agy else 0) %}
 
+  {# Keep in sync with normalizeWindows. Explicit types win over legacy durations and labels. #}
+  {% macro select_windows(metrics, slots) -%}
+    {% if metrics is sequence and metrics is not string and metrics is not mapping %}
+      {% for fallback in [false, true] %}
+        {% for metric in metrics if metric is mapping %}
+          {% set raw = metric.get('metric_type') %}
+          {% set kind = raw|trim|lower if raw is string else ('' if raw is none else 'unknown') %}
+          {% if fallback and not kind %}
+            {% set minutes, seconds = metric.get('window_minutes'), metric.get('window_seconds') %}
+            {% if minutes is none and seconds is none %}
+              {% set label = (metric.get('label') or '')|string %}
+              {% set label = label.split('·')[-1]|trim|lower %}
+              {% if label in ['5h', '5 h', '5h 额度'] %}
+                {% set kind = 'session' %}
+              {% elif label in ['7d', '7 d', 'week', 'weekly', '周额度'] %}
+                {% set kind = 'weekly' %}
+              {% endif %}
+            {% elif minutes in [none, 300] and seconds in [none, 18000] %}
+              {% set kind = 'session' %}
+            {% elif minutes in [none, 10080] and seconds in [none, 604800] %}
+              {% set kind = 'weekly' %}
+            {% endif %}
+          {% endif %}
+          {% if kind == 'session' and slots.session is none %}
+            {% set slots.session = metric %}
+          {% elif kind == 'weekly' and slots.weekly is none %}
+            {% set slots.weekly = metric %}
+          {% endif %}
+        {% endfor %}
+      {% endfor %}
+    {% endif %}
+  {%- endmacro %}
+
+  {# Match timeMs() before writing any timestamp into the initial document.
+     The public API normally supplies ISO values, but malformed data must not roll over. #}
+  {% macro iso_time(value) -%}
+    {%- if value is string and value|length >= 20 and value.isascii() -%}
+      {%- set utc = value.endswith('Z') -%}
+      {%- set wall = value[:-1] if utc else value[:-6] -%}
+      {%- set zone_ok = utc or (value[-6] in ['+', '-'] and value[-3] == ':'
+          and value[-5:-3].isdigit() and value[-2:].isdigit()
+          and value[-2:]|int < 60 and (value[-5:-3]|int < 14 or value[-5:] == '14:00')) -%}
+      {%- if zone_ok and wall[4:5] == '-' and wall[7:8] == '-' and wall[10:11] == 'T'
+          and wall[13:14] == ':' and wall[16:17] == ':' and wall|length >= 19
+          and (wall[:4] ~ wall[5:7] ~ wall[8:10] ~ wall[11:13] ~ wall[14:16] ~ wall[17:19]).isdigit()
+          and (wall|length == 19 or (wall[19] == '.' and wall[20:].isdigit())) -%}
+        {%- set y, m, d = wall[:4]|int, wall[5:7]|int, wall[8:10]|int -%}
+        {%- set leap = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) -%}
+        {%- set days = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] -%}
+        {%- if y > 0 and 1 <= m <= 12 and 1 <= d <= days[m-1]
+            and wall[11:13]|int < 24 and wall[14:16]|int < 60 and wall[17:19]|int < 60 -%}
+          {{- value -}}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endmacro %}
+
+  {% set providers = dashboard.providers or {} %}
+  {% set codex, agy = providers.get('codex'), providers.get('antigravity') %}
+  {% set visible_states = ['ready', 'stale', 'rate_limited'] %}
+  {% set blocked_states = ['source_changed', 'reauth_required'] %}
+  {% set authorized = dashboard.account and dashboard.account.status == 'active'
+      and dashboard.state in visible_states and ('codex' not in providers or
+      (codex and codex.enabled is true and codex.availability == 'available'
+       and not codex.unverified_preview and codex.state in visible_states)) %}
+  {# An explicit null account is a denial. Only a missing decision can use a URL hint. #}
+  {% set undecided = dashboard.account is undefined and 'codex' not in providers
+      and (dashboard.state is undefined or dashboard.state == 'empty') %}
+  {% set access = 'unknown' if undecided else ('allowed' if authorized else 'denied') %}
+  {% set codex_slots = namespace(session=none, weekly=none) %}
+  {% if authorized %}{% set _ = select_windows(dashboard.metrics, codex_slots) %}{% endif %}
+  {% set has_codex = codex_slots.session is not none or codex_slots.weekly is not none %}
+  {% set codex_syncing = codex and codex.syncing is true %}
+  {% set changed = dashboard.state == 'source_changed' or (codex and codex.state == 'source_changed') %}
+  {% set reauth_states = ['reauth_required', 'expired', 'invalid'] %}
+  {% set reauth = dashboard.state in reauth_states or (codex and codex.state in reauth_states)
+      or (dashboard.account and dashboard.account.status in reauth_states) %}
+  {% set waiting = codex_syncing and not changed and not reauth %}
+  {% set account_label = dashboard.account.masked_email if has_codex else '' %}
+  {% set state = 'source_changed' if changed else ('reauth_required' if reauth else dashboard.state) %}
+  {% set state = state if state in visible_states + blocked_states + ['error', 'empty'] else 'empty' %}
+  {% if state == 'ready' and not authorized %}{% set state = 'empty' %}{% endif %}
+  {% if changed %}
+    {% set empty_heading, codex_empty = '账号来源已变化', '请在 Mac 端确认账号后查看额度。' %}
+  {% elif reauth %}
+    {% set empty_heading, codex_empty = '需要重新授权', '请在 Mac 端登录后查看额度。' %}
+  {% elif waiting %}
+    {% set empty_heading, codex_empty = '同步中', '等待同步 Codex 额度' %}
+  {% elif authorized and dashboard.metrics %}
+    {% set empty_heading, codex_empty = '暂无对应窗口', '暂无可展示的 5h / 7d 额度' %}
+  {% else %}
+    {% set empty_heading, codex_empty = '等待额度数据', '未连接 Codex 账号，请在 Mac 端登录后查看额度。' %}
+  {% endif %}
+
+  {% set show_agy = agy and agy.enabled is true and agy.availability not in ['disabled', 'not_installed'] %}
+  {% set verified = show_agy and agy.availability == 'available' and not agy.unverified_preview
+      and agy.state not in blocked_states + ['expired', 'invalid', 'pending'] %}
+  {% set counts, buckets = {}, [[], [], []] %}
+  {% set groups = namespace(count=0) %}
+  {% if verified %}
+    {% for group in (agy.groups or []) if group is mapping %}
+      {% set slots = namespace(session=none, weekly=none) %}
+      {% set _ = select_windows(group.metrics, slots) %}
+      {% if slots.session is not none or slots.weekly is not none %}
+        {% set id = group.group_id|trim if group.group_id is string else '' %}
+        {% set key = id|replace('%', '%25')|replace('@', '%40')|replace('#', '%23')|replace(':', '%3A') if id else '@' ~ groups.count %}
+        {% set n = counts.get(key, 0) + 1 %}
+        {% set _ = counts.update({key: n}) %}
+        {% set key = key if n == 1 else key ~ '#' ~ n %}
+        {% set groups.count = groups.count + 1 %}
+        {% set index = 0 if id == 'gemini' else (1 if id == 'claude_gpt' else 2) %}
+        {% set label = group.label|trim if group.label is string else '' %}
+        {% set name = ['Gemini', 'Claude/GPT', label or '模型组 ' ~ groups.count][index] %}
+        {% set _ = buckets[index].append((key, name, slots)) %}
+      {% endif %}
+    {% endfor %}
+  {% endif %}
+  {% set layout = 'single' if not show_agy else ('pair' if groups.count < 2 else ('triple' if groups.count == 2 else 'multi')) %}
+  {% set resets = dashboard.reset_credits if has_codex else none %}
+  {% set count = resets.available_count if resets is mapping else none %}
+  {% set seed = none %}
+  {# A missing date collection means unknown details. Malformed containers cannot seed the page. #}
+  {% if count is integer and count is not boolean and count > 0
+        and (resets.details_stale is undefined or resets.details_stale is boolean)
+        and (resets.details_updated_at is undefined or resets.details_updated_at is none or resets.details_updated_at is string)
+        and (resets.expires_at is undefined or resets.expires_at is none or
+             (resets.expires_at is sequence and resets.expires_at is not string and resets.expires_at is not mapping)) %}
+    {% set dates = none %}
+    {% if resets.expires_at is defined and resets.expires_at is not none %}
+      {% set dates = [] %}
+      {% for date in resets.expires_at %}{% set _ = dates.append(iso_time(date) or none) %}{% endfor %}
+    {% endif %}
+    {% set seed = dict(available_count=count, expires_at=dates, details_stale=resets.details_stale is true,
+                       details_updated_at=iso_time(resets.details_updated_at) or none) %}
+  {% endif %}
+
+  {% macro slot(provider, key, model, kind, label, metric) %}
+    {% set real = metric is not none %}
+    {% set v = metric.get('remaining_pct') if real else none %}
+    {% set pct = none %}
+    {% if v is number and v is not boolean and v == v and (v - v) == 0 %}
+      {% set pct = [100, [0, v]|max]|min %}
+      {% if pct == pct|int %}{% set pct = pct|int %}{% endif %}
+    {% endif %}
+    {% set tone = 'unknown' if pct is none else ('critical' if pct <= 10 else ('warn' if pct <= 25 else 'normal')) %}
+    {% set reset = iso_time(metric.get('reset_at')) if real else none %}
+    <div class="quota-row tone-{{ tone }}" data-window-slot="{{ kind }}"
+         {% if real %}data-metric-key="{{ provider }}:{{ key }}:{{ kind }}"
+           {% if model %}role="group" aria-label="{{ model }} · {{ label }}"{% else %}data-metric-card="{{ kind }}"{% endif %}
+         {% else %}data-placeholder="1"{% endif %}>
+      <div class="row-top">
+        <span class="row-label"{% if real %} data-metric-title{% endif %}>{{ label }}</span>
+        <span class="row-countdown num"{% if real %} data-reset-copy{% endif %}
+              {% if reset %}data-reset-at="{{ reset }}"{% endif %}></span>
+      </div>
+      <div class="row-hero">
+        <span class="row-pct num"{% if real %} data-metric-percent{% endif %}><span class="row-number">{{ pct if pct is not none else '—' }}</span><span class="row-unit">{{ '%' if pct is not none else '' }}</span></span>
+      </div>
+      <div class="row-track" aria-hidden="true">
+        <div class="row-fill{% if pct is not none and 0 < pct <= 10 %} is-dot{% endif %}" style="width: {{ pct or 0 }}%;"></div>
+      </div>
+    </div>
+  {% endmacro %}
+
+  {% macro column(provider, key, name, slots) %}
+    <div class="quota-column" data-group-key="{{ key }}">
+      {% if name %}<div class="model-subhead"><span class="model-name" title="{{ name }}">{{ name }}</span></div>{% endif %}
+      <div class="quota-slots">
+        {{ slot(provider, key, name, 'session', '5h', slots.session) }}
+        {{ slot(provider, key, name, 'weekly', '7d', slots.weekly) }}
+      </div>
+    </div>
+  {% endmacro %}
+
+  {% macro card(provider, name, tag, syncing, stale, has_rows, empty) %}
+    {% set is_codex = provider == 'codex' %}
+    {% set badge = ('上次数据 · 更新中…' if stale and not is_codex else '更新中…') if syncing else ('上次记录' if stale else '') %}
+    <article class="provider-section" data-provider-card="{{ provider }}" aria-label="{{ name }} 额度"
+             data-has-badge="{{ 1 if badge else 0 }}" data-has-resets="{{ 1 if is_codex and seed else 0 }}">
+      <div class="provider-head">
+        <div class="provider-title-wrap">
+          <span class="provider-icon" aria-hidden="true">
+            {% if is_codex %}
+              <svg viewBox="29 29 122 122" width="18" height="18" fill="currentColor">
+                <path d="M75.91 73.628V62.232c0-.96.36-1.68 1.199-2.16l22.912-13.194c3.119-1.8 6.838-2.639 10.676-2.639 14.394 0 23.511 11.157 23.511 23.032 0 .839 0 1.799-.12 2.758l-23.752-13.914c-1.439-.84-2.879-.84-4.318 0L75.91 73.627Zm53.499 44.383v-27.23c0-1.68-.72-2.88-2.159-3.719L97.142 69.55l9.836-5.638c.839-.48 1.559-.48 2.399 0l22.912 13.195c6.598 3.839 11.035 11.995 11.035 19.912 0 9.116-5.397 17.513-13.915 20.992v.001Zm-60.577-23.99-9.836-5.758c-.84-.48-1.2-1.2-1.2-2.16v-26.39c0-12.834 9.837-22.55 23.152-22.55 5.039 0 9.716 1.679 13.676 4.678L70.993 55.516c-1.44.84-2.16 2.039-2.16 3.719v34.787-.002Zm21.173 12.234L75.91 98.339V81.546l14.095-7.917 14.094 7.917v16.793l-14.094 7.916Zm9.056 36.467c-5.038 0-9.716-1.68-13.675-4.678l23.631-13.676c1.439-.839 2.159-2.038 2.159-3.718V85.863l9.956 5.757c.84.48 1.2 1.2 1.2 2.16v26.389c0 12.835-9.957 22.552-23.27 22.552v.001Zm-28.43-26.75L47.72 102.778c-6.599-3.84-11.036-11.996-11.036-19.913 0-9.236 5.518-17.513 14.034-20.992v27.35c0 1.68.72 2.879 2.16 3.718l29.989 17.393-9.837 5.638c-.84.48-1.56.48-2.399 0Zm-1.318 19.673c-13.555 0-23.512-10.196-23.512-22.792 0-.959.12-1.919.24-2.879l23.63 13.675c1.44.84 2.88.84 4.32 0l30.108-17.392v11.395c0 .96-.361 1.68-1.2 2.16l-22.912 13.194c-3.119 1.8-6.837 2.639-10.675 2.639Zm29.748 14.274c14.515 0 26.63-10.316 29.39-23.991 13.434-3.479 22.071-16.074 22.071-28.91 0-8.396-3.598-16.553-10.076-22.43.6-2.52.96-5.039.96-7.557 0-17.153-13.915-29.99-29.989-29.99-3.239 0-6.358.48-9.477 1.56-5.398-5.278-12.835-8.637-20.992-8.637-14.515 0-26.63 10.316-29.39 23.991-13.434 3.48-22.07 16.074-22.07 28.91 0 8.396 3.598 16.553 10.075 22.431-.6 2.519-.96 5.038-.96 7.556 0 17.154 13.915 29.989 29.99 29.989 3.238 0 6.357-.479 9.476-1.559 5.397 5.278 12.835 8.637 20.992 8.637Z"/>
+              </svg>
+            {% else %}
+              <img src="{{ url_for('static', path='img/provider-antigravity.png') }}" width="18" height="18" alt="" />
+            {% endif %}
+          </span>
+          <h2 class="provider-name">{{ name }}</h2>
+          <span class="provider-tag" data-provider-tag="{{ provider }}">{{ tag }}</span>
+        </div>
+        <span class="provider-badge{% if syncing %} syncing{% endif %}" data-provider-badge="{{ provider }}"{% if not badge %} hidden{% endif %}>{{ badge }}</span>
+        {% if is_codex %}
+          <div class="codex-subhead" data-reset-line>
+            {% if seed %}
+              <span class="card-resets" data-reset-credits data-reset-seed='{{ seed|tojson }}' role="group" hidden>
+                <span class="card-resets-count"></span><span class="card-resets-sep">·</span><span class="card-resets-times num"></span><span class="card-resets-stale" hidden>上次记录</span>
+              </span>
+            {% endif %}
+          </div>
+        {% endif %}
+      </div>
+      <div class="quota-group-card" data-provider-body="{{ provider }}">
+        {% if has_rows %}
+          <div class="quota-rows" data-provider-rows="{{ provider }}">
+            {% if is_codex %}{{ column(provider, 'codex', '', codex_slots) }}
+            {% else %}
+              {% for key, model, slots in buckets[0] + buckets[1] + buckets[2] %}
+                {{ column(provider, key, model, slots) }}
+              {% endfor %}
+            {% endif %}
+          </div>
+        {% else %}
+          <div class="provider-empty-inline"><span>{{ empty }}</span></div>
+        {% endif %}
+      </div>
+    </article>
+  {% endmacro %}
+
+  {% set summary = (dashboard.summary or {}) if has_codex else {} %}
+  {% set updated = iso_time(summary.last_success_at) or iso_time(summary.updated_at) %}
+  {% set sources = {'oauth': 'OAuth', 'cli_rpc': 'CLI RPC', 'cli': 'CLI', 'web_session': 'Web Session',
+                    'dom_fallback': 'Web 页面兼容', 'local_snapshot': '本地测试数据'} %}
+  <body data-account-access="{{ access }}"{% if has_codex and selected_account_id %} data-dashboard-account-id="{{ selected_account_id }}"{% endif %}
+       data-agy-icon-url="{{ url_for('static', path='img/provider-antigravity.png') }}">
     <div class="dashboard-shell">
       <header class="topbar">
         <div class="topbar-inner">
+          <h1 class="dashboard-title">Token BI · 剩余额度</h1>
           <div class="account" data-account-pill aria-label="当前账号">
-            <div class="brand-mark" aria-hidden="true">TB</div>
-            <div class="account-copy">
-              <div class="account-name" data-account-name>
-                {{ dashboard.account.masked_email if dashboard.account else ('同步中' if waiting_for_codex else '未登录') }}
-              </div>
-              <div class="meta-label">Token BI</div>
-            </div>
+            <span class="account-name" data-account-name>{{ account_label or ('同步中' if waiting else '未登录') }}</span>
           </div>
-
           <div class="info-block source-block" aria-label="数据源">
-            <div class="meta-label">数据源</div>
-            <div class="info-value">
-              <span class="health-dot state-{{ dashboard.state }}" data-source-dot aria-hidden="true"></span>
-              <span data-source-label>{{ source_labels.get(dashboard.summary.source_type, '等待同步') }}</span>
-              <span class="info-detail" data-source-detail>
-                {% if dashboard.summary.source_detail and dashboard.summary.source_detail != 'unknown' %}
-                  {{ dashboard.summary.source_detail }}
-                {% elif dashboard.summary.updated_at %}
-                  已连接
-                {% else %}
-                  待同步
-                {% endif %}
-              </span>
-            </div>
+            <span data-source-label>{{ sources.get(summary.source_type, '等待同步') }}</span>
+            <span class="info-detail" data-source-detail>{{ summary.source_detail if summary.source_detail and summary.source_detail != 'unknown' else ('已连接' if has_codex and state == 'ready' else '待同步') }}</span>
           </div>
-
           <div class="info-block sync-block" aria-label="同步状态">
-            <div class="meta-label">下次同步</div>
-            <div class="info-value num refresh-countdown" data-refresh-countdown>--:--</div>
-            <div
-              class="meta-label last-sync-label"
-              data-last-sync
-              {% if codex_updated_at %}data-updated-at="{{ codex_updated_at }}"{% endif %}
-            >
-              {{ '最近同步：刚刚' if codex_updated_at else '等待首次同步' }}
+            <div class="sync-status" role="group" aria-label="下次同步">
+              <span class="health-dot state-{{ state }}" data-source-dot aria-hidden="true"></span>
+              <span class="refresh-countdown num" data-refresh-countdown>--:--</span>
             </div>
+            <span class="last-sync-label" data-last-sync{% if updated %} data-updated-at="{{ updated }}"{% endif %}>{{ '最近同步：刚刚' if updated else '等待首次同步' }}</span>
           </div>
-
-          <button class="sync-button" type="button" data-refresh-link>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M20 7v5h-5" /><path d="M19 12a7 7 0 1 1-2-5" /></svg>
-            <span data-refresh-label>同步额度</span>
+          <button class="sync-button" type="button" aria-label="同步额度" data-refresh-link>
+            <span class="sync-button-inner">
+              <span class="sync-icon" aria-hidden="true">
+                <!-- Lucide refresh-cw (ISC). Copyright (c) Cole Bemis 2013-2022 (Feather portions, MIT)
+                     and Lucide Contributors 2022. Permission to use, copy, modify, and/or distribute this
+                     software for any purpose with or without fee is hereby granted, provided that the
+                     above copyright notice and this permission notice appear in all copies. -->
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+                  <path d="M21 3v5h-5" />
+                  <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+                  <path d="M8 16H3v5" />
+                </svg>
+              </span>
+              <span class="sync-label" data-refresh-label>同步额度</span>
+            </span>
           </button>
         </div>
       </header>
-
       <main class="main">
-        {% if dashboard.message %}
+        {% if dashboard.message and has_codex %}
           <div class="message-banner" data-message-banner>{{ dashboard.message }}</div>
         {% endif %}
-
         {% if has_codex or codex_syncing or show_agy %}
-          <section
-            class="provider-grid{% if not show_agy %} single{% endif %}"
-            data-provider-grid
-          >
-            <!-- Codex Card -->
-            <article class="provider-section" data-provider-card="codex" aria-label="Codex 额度">
-              <div class="provider-head">
-                <div class="provider-title-wrap">
-                  <span class="provider-icon" aria-hidden="true">
-                    <svg viewBox="29 29 122 122" width="18" height="18" fill="currentColor">
-                      <path d="M75.91 73.628V62.232c0-.96.36-1.68 1.199-2.16l22.912-13.194c3.119-1.8 6.838-2.639 10.676-2.639 14.394 0 23.511 11.157 23.511 23.032 0 .839 0 1.799-.12 2.758l-23.752-13.914c-1.439-.84-2.879-.84-4.318 0L75.91 73.627Zm53.499 44.383v-27.23c0-1.68-.72-2.88-2.159-3.719L97.142 69.55l9.836-5.638c.839-.48 1.559-.48 2.399 0l22.912 13.195c6.598 3.839 11.035 11.995 11.035 19.912 0 9.116-5.397 17.513-13.915 20.992v.001Zm-60.577-23.99-9.836-5.758c-.84-.48-1.2-1.2-1.2-2.16v-26.39c0-12.834 9.837-22.55 23.152-22.55 5.039 0 9.716 1.679 13.676 4.678L70.993 55.516c-1.44.84-2.16 2.039-2.16 3.719v34.787-.002Zm21.173 12.234L75.91 98.339V81.546l14.095-7.917 14.094 7.917v16.793l-14.094 7.916Zm9.056 36.467c-5.038 0-9.716-1.68-13.675-4.678l23.631-13.676c1.439-.839 2.159-2.038 2.159-3.718V85.863l9.956 5.757c.84.48 1.2 1.2 1.2 2.16v26.389c0 12.835-9.957 22.552-23.27 22.552v.001Zm-28.43-26.75L47.72 102.778c-6.599-3.84-11.036-11.996-11.036-19.913 0-9.236 5.518-17.513 14.034-20.992v27.35c0 1.68.72 2.879 2.16 3.718l29.989 17.393-9.837 5.638c-.84.48-1.56.48-2.399 0Zm-1.318 19.673c-13.555 0-23.512-10.196-23.512-22.792 0-.959.12-1.919.24-2.879l23.63 13.675c1.44.84 2.88.84 4.32 0l30.108-17.392v11.395c0 .96-.361 1.68-1.2 2.16l-22.912 13.194c-3.119 1.8-6.837 2.639-10.675 2.639Zm29.748 14.274c14.515 0 26.63-10.316 29.39-23.991 13.434-3.479 22.071-16.074 22.071-28.91 0-8.396-3.598-16.553-10.076-22.43.6-2.52.96-5.039.96-7.557 0-17.153-13.915-29.99-29.989-29.99-3.239 0-6.358.48-9.477 1.56-5.398-5.278-12.835-8.637-20.992-8.637-14.515 0-26.63 10.316-29.39 23.991-13.434 3.48-22.07 16.074-22.07 28.91 0 8.396 3.598 16.553 10.075 22.431-.6 2.519-.96 5.038-.96 7.556 0 17.154 13.915 29.989 29.99 29.989 3.238 0 6.357-.479 9.476-1.559 5.397 5.278 12.835 8.637 20.992 8.637Z"/>
-                    </svg>
-                  </span>
-                  <h2 class="provider-name">Codex</h2>
-                  <span class="provider-tag" data-provider-tag="codex">{{ dashboard.account.masked_email if dashboard.account else ('同步中' if waiting_for_codex else '未连接') }}</span>
-                </div>
-                <span class="provider-badge{% if codex_syncing %} syncing{% endif %}" data-provider-badge="codex" {% if not codex_syncing and not (has_codex and dashboard.state == 'stale') %}hidden{% endif %}>{{ '更新中…' if codex_syncing else '上次记录' }}</span>
-              </div>
-              <div class="quota-group-card" data-provider-body="codex">
-                {% if has_codex %}
-                  <div class="quota-rows" data-provider-rows="codex">
-                    {% for metric in dashboard.metrics %}
-                      {% set remaining = metric.remaining_pct %}
-                      {% if remaining is none %}
-                        {% set tone = 'tone-unknown' %}
-                      {% elif remaining <= 10 %}
-                        {% set tone = 'tone-critical' %}
-                      {% elif remaining <= 25 %}
-                        {% set tone = 'tone-warn' %}
-                      {% else %}
-                        {% set tone = 'tone-normal' %}
-                      {% endif %}
-                      {% set row_label = '5h' if metric.metric_type == 'session' else ('7d' if metric.metric_type == 'weekly' else metric.label) %}
-                      <div class="quota-row {{ tone }}" data-metric-key="codex:codex:{{ metric.metric_type }}" data-metric-card="{{ metric.metric_type }}">
-                        <span class="row-label" data-metric-title>{{ row_label }}</span>
-                        <span class="row-countdown num" data-reset-copy {% if metric.reset_at %}data-reset-at="{{ metric.reset_at }}"{% endif %}>{{ '计算中' if metric.reset_at else '' }}</span>
-                        <div class="row-track" aria-hidden="true">
-                          <div class="row-fill{% if remaining is not none and remaining > 0 and remaining <= 10 %} is-dot{% endif %}" style="width: {{ remaining if remaining is not none else 0 }}%;"></div>
-                        </div>
-                        <span class="row-pct num" data-metric-percent>{% if remaining is not none %}{{ remaining }}%{% else %}—{% endif %}</span>
-                      </div>
-                    {% endfor %}
-                  </div>
-                  {% if dashboard.reset_credits and dashboard.reset_credits.available_count > 0 %}
-                    <div class="card-resets" data-reset-credits>
-                      <span>存储重置</span>
-                      <span class="card-resets-times num">计算中</span>
-                    </div>
-                  {% endif %}
-                {% else %}
-                  <div class="provider-empty-inline">
-                    <span>{{ '等待同步 Codex 额度' if waiting_for_codex else '未连接 Codex 账号，请在 Mac 端登录后查看额度。' }}</span>
-                  </div>
-                {% endif %}
-              </div>
-            </article>
-
+          <section class="provider-grid{% if not show_agy %} single{% endif %}" data-provider-grid
+                   data-layout="{{ layout }}" data-ag-count="{{ groups.count }}">
+            {{ card('codex', 'Codex', account_label or ('同步中' if waiting else '未连接'),
+                    codex_syncing, has_codex and state == 'stale', has_codex, codex_empty) }}
             {% if show_agy %}
-              <!-- Antigravity Card -->
-              <article class="provider-section" data-provider-card="antigravity" aria-label="Antigravity 额度">
-                <div class="provider-head">
-                  <div class="provider-title-wrap">
-                    <span class="provider-icon" aria-hidden="true">
-                      <img src="{{ url_for('static', path='img/provider-antigravity.png') }}" width="18" height="18" alt="" />
-                    </span>
-                    <h2 class="provider-name">Antigravity</h2>
-                    <span class="provider-tag" data-provider-tag="antigravity">{{ (agy_verified and agy_provider.account_label) or 'CLI' }}</span>
-                  </div>
-                  <span class="provider-badge{% if agy_provider.syncing %} syncing{% endif %}" data-provider-badge="antigravity" {% if not agy_provider.syncing and not agy_stale %}hidden{% endif %}>
-                    {% if agy_stale %}{{ '上次数据 · 更新中…' if agy_provider.syncing else '上次记录' }}
-                    {% elif agy_provider.syncing %}更新中…{% endif %}
-                  </span>
-                </div>
-                <div class="quota-group-card" data-provider-body="antigravity">
-                  {% if has_agy_metrics %}
-                    <div class="quota-rows" data-provider-rows="antigravity">
-                      {% for group in agy_provider.groups %}
-                        {% for metric in group.metrics %}
-                          {% set remaining = metric.remaining_pct %}
-                          {% if remaining is none %}
-                            {% set tone = 'tone-unknown' %}
-                          {% elif remaining <= 10 %}
-                            {% set tone = 'tone-critical' %}
-                          {% elif remaining <= 25 %}
-                            {% set tone = 'tone-warn' %}
-                          {% else %}
-                            {% set tone = 'tone-normal' %}
-                          {% endif %}
-                          <div class="quota-row {{ tone }}" data-metric-key="{{ metric.key or ('antigravity:' ~ group.group_id ~ ':' ~ metric.metric_type) }}">
-                            <span class="row-label" data-metric-title>{{ metric.label }}</span>
-                            <span class="row-countdown num" data-reset-copy {% if metric.reset_at %}data-reset-at="{{ metric.reset_at }}"{% endif %}>{{ '计算中' if metric.reset_at else '' }}</span>
-                            <div class="row-track" aria-hidden="true">
-                              <div class="row-fill{% if remaining is not none and remaining > 0 and remaining <= 10 %} is-dot{% endif %}" style="width: {{ remaining if remaining is not none else 0 }}%;"></div>
-                            </div>
-                            <span class="row-pct num" data-metric-percent>{% if remaining is not none %}{{ remaining }}%{% else %}—{% endif %}</span>
-                          </div>
-                        {% endfor %}
-                      {% endfor %}
-                    </div>
-                  {% else %}
-                    <div class="provider-empty-inline">
-                      <span>{{ agy_provider.message or '等待同步 Antigravity 额度' }}</span>
-                    </div>
-                  {% endif %}
-                </div>
-              </article>
+              {% set agy_empty = '暂无可展示的 5h / 7d 额度' if verified and agy.groups else
+                  ((agy.message if verified else '') or '等待同步 Antigravity 额度') %}
+              {{ card('antigravity', 'Antigravity', (verified and agy.account_label) or 'CLI',
+                      agy.syncing, groups.count and agy.state == 'stale', groups.count, agy_empty) }}
             {% endif %}
           </section>
         {% else %}
-          <div class="empty-state" data-empty-state>
-            <strong>等待额度数据</strong>
-            <span>完成账号登录后，Token BI 将展示官方返回的额度窗口。</span>
-          </div>
+          <div class="empty-state" data-empty-state><strong>{{ empty_heading }}</strong><span>{{ codex_empty }}</span></div>
         {% endif %}
       </main>
     </div>
-
     <div class="toast" data-toast role="status" aria-live="polite"></div>
-    <script src="{{ url_for('static', path='js/refresh.js') }}?v=20261227-perf"></script>
-    <script src="{{ url_for('static', path='js/dashboard.js') }}?v=20261227-perf"></script>
+    <script src="{{ url_for('static', path='js/refresh.js') }}?v={{ asset_version }}"></script>
+    <script src="{{ url_for('static', path='js/dashboard.js') }}?v={{ asset_version }}"></script>
   </body>
 </html>
