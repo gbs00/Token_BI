@@ -511,9 +511,7 @@
   function setSyncing(next) {
     syncing = next;
     var button = document.querySelector("[data-refresh-link]");
-    var label = document.querySelector("[data-refresh-label]");
     if (button) button.setAttribute("aria-busy", next ? "true" : "false");
-    if (label) label.textContent = next ? "同步中…" : "同步额度";
   }
 
   function setMessageBanner(message) {

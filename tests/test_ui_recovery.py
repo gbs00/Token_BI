@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 import pytest
@@ -439,7 +440,7 @@ def production_dashboard(now):
 
 
 @contextmanager
-def dashboard_proxy(app, prefix=b""):
+def dashboard_proxy(app, prefix, record):
     # WebKit's Route.fulfill rejects 304 as a redirect. A loopback-only HTTP proxy
     # lets both engines receive the actual status and ETag without mocking fetch.
     client = TestClient(app, base_url="http://tokenbi.test")
@@ -458,7 +459,8 @@ def dashboard_proxy(app, prefix=b""):
                 self.send_error(403)
                 return
             target = url.path + ("?" + url.query if url.query else "")
-            if url.path == "/api/v1/dashboard" and not calls:
+            record(f"proxy received {self.command} {target}")
+            if self.command == "GET" and url.path == "/api/v1/dashboard" and not calls:
                 held.set()
                 if not release.wait(10):
                     self.send_error(504)
@@ -527,18 +529,46 @@ def test_real_ssr_takeover_and_conditional_get(app, monkeypatch, engine):
       }).observe(original[0], {childList:true,subtree:true});
     """
 
-    errors = []
-    with dashboard_proxy(app, prefix) as (proxy, calls, held, release), playwright.sync_playwright() as runtime:
+    errors, timeline = [], []
+    started = monotonic()
+
+    def record(stage):
+        timeline.append(f"+{monotonic() - started:.3f}s {stage}")
+
+    def page_error(error):
+        errors.append(str(error))
+        record(f"pageerror {error}")
+
+    def route_request(route):
+        request = route.request
+        if request.url.startswith("http://tokenbi.test/"):
+            record(f"route continue {request.method} {request.url}")
+            route.continue_()
+        else:
+            record(f"route abort {request.url}")
+            route.abort()
+
+    with dashboard_proxy(app, prefix, record) as (proxy, calls, held, release), playwright.sync_playwright() as runtime:
         browser = getattr(runtime, engine).launch(headless=True, proxy=proxy)
         tab = browser.new_page(timezone_id="UTC", viewport={"width": 568, "height": 320})
         tab.set_default_timeout(5000)
-        tab.on("pageerror", lambda error: errors.append(str(error)))
-        tab.route("**/*", lambda route: route.continue_() if route.request.url.startswith("http://tokenbi.test/")
-                  else route.abort())
+        tab.on("pageerror", page_error)
+        tab.on("request", lambda req: record(f"request {req.method} {req.url}"))
+        tab.route("**/*", route_request)
         tab.clock.install(time=now - timedelta(seconds=30))
         tab.clock.pause_at(now)
-        tab.goto("http://tokenbi.test/dashboard?account_id=A", wait_until="domcontentloaded")
-        assert held.wait(5)
+        try:
+            tab.goto("http://tokenbi.test/dashboard?account_id=A", wait_until="domcontentloaded")
+            record("domcontentloaded")
+            # The route callback can still be queued. Pump Playwright while the page clock stays paused.
+            deadline = monotonic() + 5
+            while not held.is_set() and monotonic() < deadline:
+                tab.wait_for_timeout(20)
+        except playwright.TimeoutError as exc:
+            pytest.fail(f"{engine}: {exc}, pageerror={errors}\n" + "\n".join(timeline))
+        assert held.is_set() and not errors, (
+            f"{engine}: first GET not ready, pageerror={errors}\n" + "\n".join(timeline)
+        )
         assert tab.evaluate("beforeScript").count("data-reset-seed=") == 1
         assert not tab.locator("[data-reset-seed]").count()
         assert tab.locator(".card-resets-times").inner_text() == "约8h后到期"

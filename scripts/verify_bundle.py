@@ -58,7 +58,7 @@ class _DashboardAssets(HTMLParser):
         if path not in _DASHBOARD_ASSETS:
             return
         assert tag == _DASHBOARD_ASSETS[path][0] and path not in self.urls, f"Unexpected asset: {path}"
-        assert url == urljoin(self.page_url, path + "?v=20270101-aplus"), f"Invalid asset URL: {path}"
+        assert url == urljoin(self.page_url, path + "?v=20270102-aplus2"), f"Invalid asset URL: {path}"
         if tag == "link":
             assert "stylesheet" in (attributes.get("rel") or "").lower().split()
         else:

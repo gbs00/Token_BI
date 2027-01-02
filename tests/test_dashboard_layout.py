@@ -200,12 +200,61 @@ def test_normal_quota_fits_one_viewport(layout_page, width, height, mode):
         page.screenshot(path=str(output / f"{engine}-{width}x{height}-{mode}.png"))
 
 
-@pytest.mark.parametrize("width,height", VIEWPORTS)
-def test_refresh_button_geometry_and_busy_animation(layout_page, width, height):
+def refresh_button_state(button, wide, busy, stretched):
+    label = button.locator("[data-refresh-label]")
+    idle, pending = label.locator(".sync-idle"), label.locator(".sync-busy")
+    assert (button.get_attribute("aria-busy") == "true") == busy
+    assert button.get_attribute("aria-label") == "同步额度"
+    assert idle.is_visible() == (wide and not busy)
+    assert pending.is_visible() == (wide and busy)
+    state = button.evaluate("""b => {
+      const box = b.getBoundingClientRect(), icon = b.querySelector('.sync-icon').getBoundingClientRect();
+      const label = b.querySelector('[data-refresh-label]'), cells = [...label.children];
+      // A grid item stretches to the track. Measure the text itself, including the hidden alternative.
+      const text = cells.map(cell => {
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        return range.getBoundingClientRect();
+      });
+      return {
+        width: box.width, offset: icon.left - box.left,
+        visibility: cells.map(cell => getComputedStyle(cell).visibility),
+        widths: text.map(r => r.width),
+        fits: text.every(r => r.width > 0 && r.left >= icon.right && r.right <= box.right &&
+                             r.top >= box.top && r.bottom <= box.bottom)
+      };
+    }""")
+    accessible = label.aria_snapshot()
+    if wide:
+        shown, hidden = ("同步中…", "同步额度") if busy else ("同步额度", "同步中…")
+        assert label.inner_text().strip() == shown
+        assert shown in accessible and hidden not in accessible
+        assert state["visibility"] == (["hidden", "visible"] if busy else ["visible", "hidden"])
+        assert state["fits"], state
+        if stretched:
+            index = 0 if stretched == "idle" else 1
+            assert state["widths"][index] > state["widths"][1 - index] + 5, state
+    else:
+        assert not accessible and state["widths"] == [0, 0]
+    return state["width"], state["offset"]
+
+
+@pytest.mark.parametrize("width,height,theme,stretched", [
+    (width, height, theme, None)
+    for width, height in VIEWPORTS + [(520, 320), (960, 540)]
+    for theme in ("dark", "light")
+] + [
+    (width, height, "dark", stretched)
+    for width, height in [(960, 540), (1024, 768), (1920, 1080), (768, 1024)]
+    for stretched in ("idle", "busy")
+])
+def test_refresh_button_geometry_and_busy_animation(layout_page, width, height, theme, stretched):
     page, _ = layout_page
     page.set_viewport_size({"width": width, "height": height})
     page.emulate_media(reduced_motion="no-preference")
-    page.goto("http://tokenbi.test/dashboard?theme=dark")
+    page.goto(f"http://tokenbi.test/dashboard?theme={theme}")
+    if stretched:
+        page.add_style_tag(content=f".sync-label .sync-{stretched} {{ letter-spacing: 4px; }}")
     wait_layout(page, "triple", 2)
     wide = height >= 540 and width >= (960 if width > height else 768)
     compact = not wide and width > height and width >= 520
@@ -261,6 +310,8 @@ def test_refresh_button_geometry_and_busy_animation(layout_page, width, height):
     assert metrics["svgAttrs"] == ["14", "14", "0 0 24 24", "none", "currentColor", "1.9", "round", "round"]
 
     colors = "b => [b, b.querySelector('.sync-icon')].map(e=>getComputedStyle(e).backgroundColor)"
+    ink = "rgb(241, 241, 244)" if theme == "dark" else "rgb(29, 29, 31)"
+    assert svg.evaluate("e=>getComputedStyle(e).color") == ink
     brick = page.locator(".quota-row").first.evaluate("e=>getComputedStyle(e).backgroundColor")
     border = page.locator(".topbar").evaluate("e=>getComputedStyle(e).borderBottomColor")
     assert button.evaluate(colors) == ([brick, transparent] if wide else [transparent, brick])
@@ -277,9 +328,12 @@ def test_refresh_button_geometry_and_busy_animation(layout_page, width, height):
         : fetch(url,opts);
     }""")
     before = icon.bounding_box()
+    size = refresh_button_state(button, wide, False, stretched)
     button.click()
-    assert button.get_attribute("aria-busy") == "true" and label.text_content() == "同步中…"
+    assert refresh_button_state(button, wide, True, stretched) == size
     assert icon.bounding_box() == pytest.approx(before, abs=0.5)
+    assert svg.evaluate("e=>getComputedStyle(e).color") == ink
+    assert button.evaluate(colors) == ([border, transparent] if wide else [transparent, border])
     assert button.evaluate("""b => [b, ...b.querySelectorAll('span')].every(e=>
       getComputedStyle(e).animationName==='none' && getComputedStyle(e).transform==='none')""")
     assert svg.evaluate("e=>getComputedStyle(e).animationName") == "tokenbi-dash-spin"
@@ -300,7 +354,8 @@ def test_refresh_button_geometry_and_busy_animation(layout_page, width, height):
     page.locator('[data-refresh-link][aria-busy="false"]').wait_for()
     page.emulate_media(reduced_motion="no-preference")
     assert svg.evaluate("e=>getComputedStyle(e).animationName") == "none"
-    assert label.text_content() == "同步额度"
+    assert refresh_button_state(button, wide, False, stretched) == size
+    assert icon.bounding_box() == pytest.approx(before, abs=0.5)
 
 
 def test_dashboard_never_displays_preview_and_keeps_expired_quota_while_syncing(layout_page):

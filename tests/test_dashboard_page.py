@@ -293,6 +293,9 @@ def test_dashboard_latest_ui_keeps_source_detail_sync_state_and_reset_countdown(
     assert "data-source-detail" in html
     assert "data-last-sync" in html
     assert 'class="sync-button"' in html
+    assert html.count("data-refresh-label") == 1
+    assert '<span class="sync-idle">同步额度</span>' in html
+    assert '<span class="sync-busy">同步中…</span>' in html
     assert html.count("data-reset-copy") == 2
 
 
@@ -436,9 +439,10 @@ def test_dashboard_assets_are_versioned_in_load_order(app):
     client = TestClient(app, base_url="http://127.0.0.1:8765")
     url = "http://127.0.0.1:8765/dashboard"
     html = client.get(url).text
-    paths = ["/static/" + path + "?v=20270101-aplus"
+    paths = ["/static/" + path + "?v=20270102-aplus2"
              for path in ("css/dashboard.css", "js/refresh.js", "js/dashboard.js")]
-    assert all(html.count(path) == 1 for path in paths) and "20261227-perf" not in html
+    assert all(html.count(path) == 1 for path in paths)
+    assert "20270101-aplus" not in html and "20261227-perf" not in html
     assert html.index(paths[1]) < html.index(paths[2])
     requests = []
 
@@ -478,17 +482,17 @@ def test_bundle_rejects_invalid_dashboard_assets(app, fault):
     url = "http://127.0.0.1:8765/dashboard"
     html = client.get(url).text
     if fault == "old":
-        html = html.replace("20270101-aplus", "20261227-perf", 1)
+        html = html.replace("20270102-aplus2", "20270101-aplus", 1)
     elif fault == "missing":
-        html = html.replace("?v=20270101-aplus", "", 1)
+        html = html.replace("?v=20270102-aplus2", "", 1)
     elif fault == "duplicate":
-        html += '<script src="/static/js/refresh.js?v=20270101-aplus"></script>'
+        html += '<script src="/static/js/refresh.js?v=20270102-aplus2"></script>'
     elif fault == "reverse":
         html = html.replace("refresh.js", "temp.js").replace("dashboard.js", "refresh.js").replace("temp.js", "dashboard.js")
     elif fault == "foreign":
         html = html.replace("127.0.0.1:8765/static/js/", "example.invalid/static/js/")
     elif fault == "fragment":
-        html = html.replace("20270101-aplus", "20270101-aplus#fragment", 1)
+        html = html.replace("20270102-aplus2", "20270102-aplus2#fragment", 1)
     elif fault in ("async", "defer", "module"):
         flag = 'type="module"' if fault == "module" else fault
         html = html.replace("<script src=", f"<script {flag} src=", 1)
@@ -534,7 +538,7 @@ def test_bundle_dashboard_asset_redirect_rejected_before_second_hop(app):
                 verify_bundle.verify_dashboard_assets(html, url, verify_bundle.bundle_opener())
             assert failure.value.code == 302
             failure.value.close()
-            assert requests == ["/static/css/dashboard.css?v=20270101-aplus"]
+            assert requests == ["/static/css/dashboard.css?v=20270102-aplus2"]
         finally:
             server.shutdown()
             thread.join()

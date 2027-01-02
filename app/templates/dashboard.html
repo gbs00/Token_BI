@@ -30,7 +30,7 @@
         }
       })();
     </script>
-    {% set asset_version = "20270101-aplus" %}
+    {% set asset_version = "20270102-aplus2" %}
     <link rel="stylesheet" href="{{ url_for('static', path='css/dashboard.css') }}?v={{ asset_version }}" />
   </head>
 
@@ -294,7 +294,10 @@
                   <path d="M8 16H3v5" />
                 </svg>
               </span>
-              <span class="sync-label" data-refresh-label>同步额度</span>
+              <span class="sync-label" data-refresh-label>
+                <span class="sync-idle">同步额度</span>
+                <span class="sync-busy">同步中…</span>
+              </span>
             </span>
           </button>
         </div>

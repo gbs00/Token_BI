@@ -553,11 +553,23 @@ svg { display: block; }
   }
   .dashboard-title { font-size: 15px; }
   .account, .source-block { display: flex; flex-direction: column; }
-  .source-block span, .last-sync-label, .sync-label, .provider-tag { display: block; }
+  .source-block span, .last-sync-label, .provider-tag { display: block; }
   .refresh-countdown, .account-name { font-size: 13px; }
   .sync-button { width: auto; height: 36px; padding: 0 10px; border: 1px solid var(--border); background: var(--brick); }
   .sync-button:hover { background: var(--border); }
-  .sync-label { min-width: 4em; margin-left: 6px; font-size: 12px; font-weight: 600; }
+  /* Both labels size the same grid cell, even while one is hidden. */
+  .sync-label {
+    display: inline-grid;
+    flex: 0 0 auto;
+    align-items: center;
+    margin-left: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .sync-label > span { grid-area: 1 / 1; text-align: left; }
+  .sync-busy, .sync-button[aria-busy="true"] .sync-idle { visibility: hidden; }
+  .sync-button[aria-busy="true"] .sync-busy { visibility: visible; }
   .sync-icon { width: 14px; height: 14px; padding: 0; border: 0; border-radius: 0; }
   .sync-icon, .sync-button:hover .sync-icon { background: none; }
   .provider-badge, .card-resets { font-size: 11.5px; }
