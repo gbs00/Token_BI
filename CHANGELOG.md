@@ -2,6 +2,30 @@
 
 本文记录 Token BI 从需求探索到可运行 MVP 的关键版本变化。版本号用于产品与架构沟通，不强绑定发布包。
 
+## v1.3.5 - 副屏看板方案 A+、重置摘要与 Safari 刷新按钮
+
+2027-01-02 完成本地签名构建及升级验证。详见[更新说明](docs/RELEASE_NOTES_v1.3.5.md)和[发布验证](docs/releases/v1.3.5-verification.md)。
+
+- 双源横屏按 Codex、Gemini、Claude/GPT 对齐 5 小时与 7 天额度，单组、单源、竖屏与宽屏按可用空间布局。缺少窗口时保留占位。
+- 静态显示存储重置次数及到期提示。可信明细和含损坏项的明细分别维护时间上界，防止时钟回拨后过期次数复现，并保留新版本的有效次数。
+- 换号或授权失效时清除旧账号显示与提示。保留首屏节点和条件请求复用，修正旧版 Safari 刷新箭头挤压和忙碌态旋转。
+- Python 1,236 项、桌面 JS 29 项、Rust 50 项及额外图像导出通过。原密钥签名的更新归档通过 8 个升级起点及完整 v1.3.4 临时副本验证。App 39.47 MB，DMG 17.82 MB，较上版分别变化 +47,888 和 +16,678 字节。
+
+<details>
+<summary>v1.3.5 包体与 SHA-256</summary>
+
+主程序 SHA-256 为 `f7288544df01042bc3ebd2a7c90ade7f5b3af44b75b0e6fcc854a975988f4336`。
+
+| 附件 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `Token.BI_1.3.5_aarch64.dmg` | 17823387 | `6e0ca2b356e8a01a514c3c7bca27ec51a684ae684054b43e5fd20cd59c0d7e76` |
+| `Token.BI_1.3.5_aarch64.app.tar.gz` | 17447012 | `d38c040b81e14586907b69067bcfcff3d712ab6421d3bb376990f18c262620ea` |
+| `Token.BI_1.3.5_aarch64.app.tar.gz.sig` | 408 | `647e32751071070670e69ca1b88dcc0e19ba25e8f92725bc019ec60841775211` |
+| `latest.json` | 2779 | `bb947b3276aca56b7d96c1b8f3a3e70727083c2d3191ea903d4ac2bf85a8b7e9` |
+| `SHA256SUMS` | 375 | `c82daa460ca1f3114e1499159d68ff3e94f606019238e915648e1c256261dc24` |
+
+</details>
+
 ## v1.3.4 - 双尺 Gauge 桌面图标、账号隐私与副屏刷新优化
 
 2027-01-01 21:17:27（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.4)并设为最新版，发布源码 `7e175da`。5 个附件的无认证下载和 SHA-256 核对通过，使用正式更新地址完成 1.3.3 完整副本隔离升级。详见[更新说明](docs/RELEASE_NOTES_v1.3.4.md)、[发布验证](docs/releases/v1.3.4-verification.md)及[发布回执](docs/releases/v1.3.4-release.md)。
