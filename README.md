@@ -1,8 +1,10 @@
 # Token BI 解决方案
 
-## Token BI 1.3.5
+## 当前发布版本 [1.3.5](https://github.com/gbs00/Token_BI/releases/tag/v1.3.5)
 
-副屏看板改为三列对齐的额度卡片，横屏方便比较 5 小时和 7 天的剩余额度，竖屏按来源分区。Codex 重置次数与最近到期时间直接显示，修复旧版 Safari 刷新图标受挤压的问题。详见[更新说明](docs/RELEASE_NOTES_v1.3.5.md)和[发布验证](docs/releases/v1.3.5-verification.md)。
+副屏看板改为三列对齐的额度卡片，横屏方便比较 5 小时和 7 天的剩余额度，竖屏按来源分区。Codex 重置次数与最近到期时间直接显示，修复旧版 Safari 刷新图标受挤压的问题。详见[更新说明](docs/RELEASE_NOTES_v1.3.5.md)、[发布验证](docs/releases/v1.3.5-verification.md)和[发布回执](docs/releases/v1.3.5-release.md)。
+
+已于 2027-01-02 09:07:09（Asia/Shanghai）发布为最新版。5 个公开附件均通过 SHA-256 校验，已使用正式更新地址验证 v1.3.4 完整 App 副本的隔离升级。[发布提交的 Checks](https://github.com/gbs00/Token_BI/actions/runs/53227125124) 复跑仍有 3 项宽屏 Chromium 用例失败。
 
 在「设置 → Token BI 软件更新」中点击「检查更新」，或从 [GitHub Releases](https://github.com/gbs00/Token_BI/releases/latest) 下载最新 DMG。支持 Apple Silicon、macOS 11 或更高版本，沿用原生 WKWebView 和[共享 Python 运行库](docs/releases/v1.2.6-shared-runtime.md)。
 

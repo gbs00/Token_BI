@@ -4,7 +4,7 @@
 
 ## v1.3.5 - 副屏看板方案 A+、重置摘要与 Safari 刷新按钮
 
-2027-01-02 完成本地签名构建及升级验证。详见[更新说明](docs/RELEASE_NOTES_v1.3.5.md)和[发布验证](docs/releases/v1.3.5-verification.md)。
+2027-01-02 09:07:09（Asia/Shanghai）[正式发布](https://github.com/gbs00/Token_BI/releases/tag/v1.3.5)并设为 Latest，发布源码 `64645cd`。5 个附件的无认证下载与 SHA-256 核对通过。使用正式更新地址完成 v1.3.4 完整副本升级，[GitHub Checks](https://github.com/gbs00/Token_BI/actions/runs/53227125124) 复跑仍有 3 项宽屏 Chromium 用例失败。详见[更新说明](docs/RELEASE_NOTES_v1.3.5.md)、[发布验证](docs/releases/v1.3.5-verification.md)和[发布回执](docs/releases/v1.3.5-release.md)。
 
 - 双源横屏按 Codex、Gemini、Claude/GPT 对齐 5 小时与 7 天额度，单组、单源、竖屏与宽屏按可用空间布局。缺少窗口时保留占位。
 - 静态显示存储重置次数及到期提示。可信明细和含损坏项的明细分别维护时间上界，防止时钟回拨后过期次数复现，并保留新版本的有效次数。
